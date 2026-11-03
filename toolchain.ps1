@@ -53,6 +53,15 @@ if (-not $flutter) {
     throw 'Flutter was not found. Set FLUTTER_ROOT or add Flutter\bin to PATH.'
 }
 
+function Invoke-FlutterPubGetQuietly {
+    $pubOutput = @(& $flutter.Source pub get 2>&1)
+    $pubExitCode = $LASTEXITCODE
+    if ($pubExitCode -ne 0) {
+        $pubOutput | ForEach-Object { [Console]::Error.WriteLine($_) }
+        throw "Flutter dependency resolution failed with exit code $pubExitCode."
+    }
+}
+
 Set-Location $projectRoot
 switch ($Command) {
     'bootstrap' {
@@ -63,8 +72,14 @@ switch ($Command) {
     'pub-get'       { & $flutter.Source pub get @Arguments }
     'analyze'       { & $flutter.Source analyze @Arguments }
     'test'          { & $flutter.Source test @Arguments }
-    'build-windows' { & $flutter.Source build windows @Arguments }
-    'build-apk'     { & $flutter.Source build apk @Arguments }
+    'build-windows' {
+        Invoke-FlutterPubGetQuietly
+        & $flutter.Source build windows @Arguments --no-pub
+    }
+    'build-apk' {
+        Invoke-FlutterPubGetQuietly
+        & $flutter.Source build apk @Arguments --no-pub
+    }
     'doctor'        { & $flutter.Source doctor -v @Arguments }
 }
 

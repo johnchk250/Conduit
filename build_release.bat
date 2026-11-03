@@ -39,7 +39,12 @@ echo.
 echo ============================================================
 echo  Building Windows Release (.exe)...
 echo ============================================================
-call flutter build windows --release
+call :resolve_dependencies
+if errorlevel 1 (
+    echo [ERROR] Flutter dependency resolution failed.
+    goto :err
+)
+call flutter build windows --release --no-pub
 if %errorlevel% neq 0 (
     echo [ERROR] Windows build failed.
     goto :err
@@ -54,7 +59,12 @@ echo.
 echo ============================================================
 echo  Building Android Release APK...
 echo ============================================================
-call flutter build apk --release
+call :resolve_dependencies
+if errorlevel 1 (
+    echo [ERROR] Flutter dependency resolution failed.
+    goto :err
+)
+call flutter build apk --release --no-pub
 if %errorlevel% neq 0 (
     echo [ERROR] Android build failed.
     goto :err
@@ -69,7 +79,12 @@ echo.
 echo ============================================================
 echo  Building Windows Release (.exe)...
 echo ============================================================
-call flutter build windows --release
+call :resolve_dependencies
+if errorlevel 1 (
+    echo [ERROR] Flutter dependency resolution failed.
+    goto :err
+)
+call flutter build windows --release --no-pub
 if %errorlevel% neq 0 (
     echo [ERROR] Windows build failed.
     goto :err
@@ -80,7 +95,12 @@ echo.
 echo ============================================================
 echo  Building Android Release APK...
 echo ============================================================
-call flutter build apk --release
+call :resolve_dependencies
+if errorlevel 1 (
+    echo [ERROR] Flutter dependency resolution failed.
+    goto :err
+)
+call flutter build apk --release --no-pub
 if %errorlevel% neq 0 (
     echo [ERROR] Android build failed.
     goto :err
@@ -102,6 +122,14 @@ echo  Build process failed with error code %errorlevel%.
 echo ============================================================
 pause
 goto menu
+
+:resolve_dependencies
+set "PUB_LOG=%TEMP%\conduit-pub-%RANDOM%.log"
+call flutter pub get > "%PUB_LOG%" 2>&1
+set "PUB_EXIT=%ERRORLEVEL%"
+if not "%PUB_EXIT%"=="0" if exist "%PUB_LOG%" type "%PUB_LOG%"
+if exist "%PUB_LOG%" del /q "%PUB_LOG%" >nul 2>&1
+exit /b %PUB_EXIT%
 
 :exit_script
 exit /b 0
