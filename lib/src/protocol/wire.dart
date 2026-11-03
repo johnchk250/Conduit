@@ -68,7 +68,8 @@ class Msg {
   // it never touches indexDiff / upsertLocal / the needs-queue.
   //
   // Allowlisted command names (enforced on the PC executor side):
-  //   shutdown_10 … shutdown_60  — schedule shutdown in N minutes
+  //   shutdown_<N>               — schedule shutdown in N minutes (1…1440;
+  //                                validated by RemoteCommandExecutor.parseShutdownMinutes)
   //   shutdown_cancel            — abort a pending timed shutdown
   //   sleep                      — suspend to RAM
   //   hibernate                  — suspend to disk

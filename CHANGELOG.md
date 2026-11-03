@@ -6,6 +6,10 @@ versioning for published application releases.
 
 ## [Unreleased]
 
+- Added a **Custom time** shutdown timer to the Remote screen: enter any delay
+  from 1 to 1440 minutes. The PC validates `shutdown_<minutes>` strictly
+  against that range instead of a fixed list. Both the phone and the PC must
+  run this version; an older PC build rejects non-preset values.
 - Added an authoritative folder-mirror mode in either direction. The replica
   restores source files that are edited or deleted locally, removes
   replica-only files, propagates source deletion batches, and never sends

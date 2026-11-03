@@ -35,11 +35,11 @@ class RemoteCommandExecutor {
   static const _chRemoteKeys = MethodChannel('conduit/remote_keys');
 
   // ---- Allowlist -----------------------------------------------------------
-  /// Every command the PC will act on. Anything else is dropped.
-  static const _shutdownMinutes = [10, 20, 30, 40, 50, 60];
-
+  /// Every fixed command the PC will act on. Anything else is dropped.
+  /// Timed shutdowns (`shutdown_<minutes>`) are validated by
+  /// [parseShutdownMinutes] instead of being enumerated here; use [isAllowed]
+  /// for the complete check.
   static final Set<String> allowlist = {
-    for (final m in _shutdownMinutes) 'shutdown_$m',
     'shutdown_cancel',
     'sleep',
     'hibernate',
@@ -51,6 +51,30 @@ class RemoteCommandExecutor {
     'volume_mute',
   };
 
+  /// Accepted range for a timed shutdown, in minutes (1 min … 24 h).
+  static const int minShutdownMinutes = 1;
+  static const int maxShutdownMinutes = 1440;
+
+  // Strict form: no sign, no leading zero, at most 4 digits.
+  static final RegExp _shutdownRe = RegExp(r'^shutdown_([1-9][0-9]{0,3})$');
+
+  /// Minutes encoded in a `shutdown_<minutes>` command name, or null when the
+  /// name is not of that form or the value is outside
+  /// [minShutdownMinutes]..[maxShutdownMinutes].
+  static int? parseShutdownMinutes(String name) {
+    final match = _shutdownRe.firstMatch(name);
+    if (match == null) return null;
+    final minutes = int.parse(match.group(1)!);
+    if (minutes < minShutdownMinutes || minutes > maxShutdownMinutes) {
+      return null;
+    }
+    return minutes;
+  }
+
+  /// True if [name] is a fixed allowlisted command or a valid timed shutdown.
+  static bool isAllowed(String name) =>
+      allowlist.contains(name) || parseShutdownMinutes(name) != null;
+
   // ---- Public API ----------------------------------------------------------
 
   /// Execute [name] if it is in the allowlist and the feature is enabled.
@@ -60,7 +84,7 @@ class RemoteCommandExecutor {
       _log('Remote control is disabled — ignoring command "$name"');
       return false;
     }
-    if (!allowlist.contains(name)) {
+    if (!isAllowed(name)) {
       _log('Unknown command "$name" — rejected (not in allowlist)',
           isError: true);
       return false;
@@ -79,14 +103,12 @@ class RemoteCommandExecutor {
 
   Future<void> _dispatch(String name) async {
     // ---- Shutdown family ---------------------------------------------------
-    if (name.startsWith('shutdown_') && name != 'shutdown_cancel') {
-      final minutes = int.tryParse(name.replaceFirst('shutdown_', ''));
-      if (minutes != null) {
-        final seconds = minutes * 60;
-        // /f: force close apps  /t: delay in seconds
-        await _shell('shutdown', ['/s', '/f', '/t', '$seconds']);
-        return;
-      }
+    final minutes = parseShutdownMinutes(name);
+    if (minutes != null) {
+      final seconds = minutes * 60;
+      // /f: force close apps  /t: delay in seconds
+      await _shell('shutdown', ['/s', '/f', '/t', '$seconds']);
+      return;
     }
     switch (name) {
       case 'shutdown_cancel':

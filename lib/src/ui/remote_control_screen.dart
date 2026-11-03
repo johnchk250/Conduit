@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'
+    show FilteringTextInputFormatter, LengthLimitingTextInputFormatter;
 import 'typography.dart';
 import 'package:provider/provider.dart';
 
 import '../app_state.dart';
 import '../core/config_store.dart';
+import '../desktop/commands.dart' show RemoteCommandExecutor;
 import '../net/transport.dart';
 import 'glass.dart';
 
@@ -12,7 +15,8 @@ import 'glass.dart';
 /// Compact glass layout designed to fit on a single screen page view without scrolling:
 ///   • GlassStatusBanner — status at the top
 ///   • PC-only: GlassListTile toggle (Windows only)
-///   • Power GlassPanel — 1 row of 6 compact minute chips + 1 row of 3 action buttons
+///   • Power GlassPanel — 1 row of 6 compact minute chips + a custom-minutes
+///     button + 1 row of 3 action buttons
 ///   • Media GlassPanel — horizontal Prev / Play-Pause / Next buttons
 ///   • Volume GlassPanel — horizontal Down / Mute / Up buttons
 class RemoteControlScreen extends StatefulWidget {
@@ -23,8 +27,13 @@ class RemoteControlScreen extends StatefulWidget {
 }
 
 class _RemoteControlScreenState extends State<RemoteControlScreen> {
+  static const _presetMinutes = [10, 20, 30, 40, 50, 60];
+
   String? _lastSent;
   String? _selectedPeerId;
+
+  /// Last custom value sent, used to prefill the custom-timer dialog.
+  int? _lastCustomMinutes;
 
   @override
   Widget build(BuildContext context) {
@@ -156,7 +165,7 @@ class _RemoteControlScreenState extends State<RemoteControlScreen> {
                   // Row 1: 6 compact minute buttons in a single row
                   Row(
                     children: [
-                      for (final min in [10, 20, 30, 40, 50, 60]) ...[
+                      for (final min in _presetMinutes) ...[
                         _minuteButton(
                           context,
                           min,
@@ -164,9 +173,18 @@ class _RemoteControlScreenState extends State<RemoteControlScreen> {
                           c,
                           selectedPeer?.deviceId,
                         ),
-                        if (min != 60) const SizedBox(width: 4),
+                        if (min != _presetMinutes.last)
+                          const SizedBox(width: 4),
                       ],
                     ],
+                  ),
+                  const SizedBox(height: 6),
+                  // Custom minutes (any value 1…maxShutdownMinutes)
+                  _customButton(
+                    context,
+                    canSend,
+                    c,
+                    selectedPeer?.deviceId,
                   ),
                   const SizedBox(height: 10),
                   // Row 2: Sleep / Hibernate / Cancel
@@ -384,7 +402,70 @@ class _RemoteControlScreenState extends State<RemoteControlScreen> {
     }
   }
 
+  Future<void> _customShutdown(AppState state, String targetPeerId) async {
+    final minutes = await showDialog<int>(
+      context: context,
+      builder: (_) => _CustomShutdownDialog(initial: _lastCustomMinutes),
+    );
+    if (minutes == null || !mounted) return;
+    _lastCustomMinutes = minutes;
+    await _send(state, 'shutdown_$minutes', targetPeerId);
+  }
+
   // ---- Local helpers -----------------------------------------------------------
+
+  Widget _customButton(
+    BuildContext context,
+    bool enabled,
+    GlassColors c,
+    String? targetPeerId,
+  ) {
+    final sentMinutes =
+        RemoteCommandExecutor.parseShutdownMinutes(_lastSent ?? '');
+    final selected =
+        sentMinutes != null && !_presetMinutes.contains(sentMinutes);
+    final color = c.amber;
+    final fg = enabled ? color : c.textTertiary;
+    return InkWell(
+      onTap: enabled
+          ? () => _customShutdown(context.read<AppState>(), targetPeerId!)
+          : null,
+      borderRadius: BorderRadius.circular(8),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        alignment: Alignment.center,
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        decoration: BoxDecoration(
+          color: selected
+              ? color.withValues(alpha: 0.25)
+              : enabled
+                  ? color.withValues(alpha: 0.1)
+                  : c.textTertiary.withValues(alpha: 0.05),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: color.withValues(alpha: selected ? 0.6 : 0.25),
+          ),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.timer_outlined, size: 16, color: fg),
+            const SizedBox(width: 6),
+            Text(
+              selected ? '✓' : 'Custom time',
+              style: AppTypography.manrope(
+                textStyle: TextStyle(
+                  color: fg,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 12,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _minuteButton(
     BuildContext context,
@@ -472,6 +553,109 @@ class _SelectedPcDetails extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Dialog for entering an arbitrary shutdown delay in minutes.
+///
+/// Pops the validated minutes (1…[RemoteCommandExecutor.maxShutdownMinutes])
+/// when the user confirms, or null when dismissed. Owns its controller so it is
+/// disposed together with the dialog route.
+class _CustomShutdownDialog extends StatefulWidget {
+  const _CustomShutdownDialog({this.initial});
+
+  final int? initial;
+
+  @override
+  State<_CustomShutdownDialog> createState() => _CustomShutdownDialogState();
+}
+
+class _CustomShutdownDialogState extends State<_CustomShutdownDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initial?.toString() ?? '');
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  /// Valid minutes, or null when the field is empty / out of range.
+  int? get _minutes {
+    final v = int.tryParse(_controller.text);
+    if (v == null) return null;
+    if (v < RemoteCommandExecutor.minShutdownMinutes ||
+        v > RemoteCommandExecutor.maxShutdownMinutes) {
+      return null;
+    }
+    return v;
+  }
+
+  static String _format(int minutes) {
+    if (minutes < 60) return '$minutes min';
+    final h = minutes ~/ 60;
+    final m = minutes % 60;
+    return m == 0 ? '$h h' : '$h h $m min';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const max = RemoteCommandExecutor.maxShutdownMinutes;
+    final minutes = _minutes;
+    final hasText = _controller.text.isNotEmpty;
+    return AlertDialog(
+      icon:
+          const Icon(Icons.timer_outlined, size: 36, color: Color(0xFFFF6F00)),
+      title: const Text('Custom shutdown timer'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            inputFormatters: [
+              FilteringTextInputFormatter.digitsOnly,
+              LengthLimitingTextInputFormatter(4),
+            ],
+            decoration: InputDecoration(
+              labelText: 'Minutes',
+              suffixText: 'min',
+              errorText:
+                  hasText && minutes == null ? 'Enter 1 to $max minutes' : null,
+              helperText: minutes != null
+                  ? '= ${_format(minutes)}'
+                  : 'Up to $max min (24 h)',
+            ),
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) {
+              final v = _minutes;
+              if (v != null) Navigator.of(context).pop(v);
+            },
+          ),
+          const SizedBox(height: 12),
+          const Text(
+            'Use "Cancel" in the Power section to abort if you change your mind.',
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton.icon(
+          style:
+              FilledButton.styleFrom(backgroundColor: const Color(0xFFFF6F00)),
+          onPressed:
+              minutes == null ? null : () => Navigator.of(context).pop(minutes),
+          icon: const Icon(Icons.power_settings_new_rounded),
+          label: Text(
+              minutes == null ? 'Shutdown' : 'Shutdown in ${_format(minutes)}'),
         ),
       ],
     );
