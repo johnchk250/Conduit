@@ -107,6 +107,7 @@ class IndexScanner {
     int? maxFileSizeBytes,
     void Function(int signature)? onDiskSignature,
     bool authoritative = false,
+    bool recordTombstones = true,
     Duration emptyListingRecheckDelay = const Duration(seconds: 3),
   }) async {
     final observations = <LocalFileObservation>[];
@@ -195,6 +196,7 @@ class IndexScanner {
     // authority only; unchanged files still use the same durable size+mtime
     // fingerprint fast path as two-way and ordinary one-way sync.
     final blockMassDeletion = !authoritative &&
+        recordTombstones &&
         DeleteSafetyPolicy.shouldHold(
           deletedCount: missingLocalPaths.length,
           existingCount: localPaths.length,
@@ -209,6 +211,7 @@ class IndexScanner {
       seenPaths: effectiveSeenPaths,
       deviceId: deviceId,
       authoritative: authoritative,
+      recordTombstones: recordTombstones,
     );
     final maxSeq =
         changed.isEmpty ? await db.maxSequence() : changed.last.sequence;

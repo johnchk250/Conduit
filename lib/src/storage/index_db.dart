@@ -674,6 +674,7 @@ class IndexDb {
     required Set<String> seenPaths,
     required String deviceId,
     bool authoritative = false,
+    bool recordTombstones = true,
   }) async {
     return _db.transaction((txn) async {
       final rows = await txn.rawQuery('SELECT * FROM files');
@@ -732,6 +733,15 @@ class IndexDb {
         final hasLocalBytes = prior.localSha.isNotEmpty ||
             (prior.localSize >= 0 && localCounter > 0);
         if (!hasLocalBytes) continue;
+        if (!recordTombstones) {
+          // Receive-only pairs never advertise local deletions. Remove the
+          // stale local row instead of creating a permanent local tombstone
+          // that fights _peerLive across sessions.
+          await txn
+              .delete('files', where: 'path = ?', whereArgs: [prior.relPath]);
+          current.remove(prior.relPath);
+          continue;
+        }
         nextSequence++;
         final tombstone = IndexEntry(
           relPath: prior.relPath,
@@ -851,12 +861,30 @@ class IndexDb {
     required String sha,
     int? size,
     int? mtime,
+    IndexEntry? remoteEntry,
   }) async {
     await _db.transaction((txn) async {
       final existing = await txn
           .rawQuery('SELECT * FROM files WHERE path = ? LIMIT 1', [relPath]);
-      if (existing.isEmpty) return;
+      if (existing.isEmpty) {
+        if (remoteEntry == null || remoteEntry.deleted) return;
+        await txn.insert(
+          'files',
+          _entryToRow(remoteEntry.withLocalSha(
+            sha,
+            observedSize: size,
+            observedMtime: mtime,
+          )),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        return;
+      }
       final prior = _rowToEntry(existing.first);
+      // Never stamp local disk confirmation onto a tombstone row: keeping
+      // deleted=1 while setting local_sha creates a split-brain state where
+      // _propagateRemoteDeletes deletes the bytes while localSnapshot excludes
+      // the path and indexDiff keeps re-fetching it.
+      if (prior.deleted) return;
       if (prior.localSha == sha &&
           (size == null || prior.localSize == size) &&
           (mtime == null || prior.localMtime == mtime)) {
@@ -917,7 +945,11 @@ class IndexDb {
   /// content over a genuine edit → the edit is reverted. Merging preserves
   /// every device's counter, so the side that edits ends up strictly
   /// dominating the side that merely received.
-  Future<void> applyRemote(IndexEntry remote) async {
+  Future<void> applyRemote(
+    IndexEntry remote, {
+    bool allowLocalTombstoneOverride = false,
+    String? localDeviceId,
+  }) async {
     await _db.transaction((txn) async {
       final existing = await txn.rawQuery(
           'SELECT * FROM files WHERE path = ? LIMIT 1', [remote.relPath]);
@@ -939,33 +971,94 @@ class IndexDb {
       final mergedVersion =
           (prior?.version ?? const VersionVector.empty()).merge(remote.version);
 
-      // A live version that causally dominates our tombstone is an explicit
-      // resurrection. Accept it even when its per-device sequence is lower
-      // than ours (sequences are not comparable across devices), but mark it
-      // as awaiting local bytes. The old tombstone contains our device counter;
-      // without this sentinel localSnapshot/localLivePaths would mistake the
-      // metadata-only row for a file we still have, re-tombstone it before the
-      // fetch, and send a newer delete back to the restoring peer.
-      if (prior?.deleted == true &&
-          !remote.deleted &&
-          remote.version.dominates(prior!.version)) {
-        final staged = IndexEntry(
-          relPath: remote.relPath,
-          size: remote.size,
-          mtime: remote.mtime,
-          sha256: remote.sha256,
-          version: mergedVersion,
-          sequence: remote.sequence > prior.sequence
-              ? remote.sequence
-              : prior.sequence,
-          deleted: false,
-          blockHashes: remote.blockHashes,
-          localSha: '',
-          localSize: -1,
-          localMtime: -1,
+      if (prior?.deleted == true && !remote.deleted) {
+        // A live peer version that is causally newer OR concurrent with our
+        // tombstone (edit/create wins over concurrent delete) resurrects the
+        // row even when its per-device sequence is <= ours. Stage it with
+        // localSize = -1 until the bytes are fetched so localLivePaths does not
+        // re-tombstone it mid-flight.
+        if (!prior!.version.dominatesEq(remote.version)) {
+          final staged = IndexEntry(
+            relPath: remote.relPath,
+            size: remote.size,
+            mtime: remote.mtime,
+            sha256: remote.sha256,
+            version: mergedVersion,
+            sequence: remote.sequence > prior.sequence
+                ? remote.sequence
+                : prior.sequence,
+            deleted: false,
+            blockHashes: remote.blockHashes,
+            localSha: '',
+            localSize: -1,
+            localMtime: -1,
+          );
+          await txn.insert('files', _entryToRow(staged),
+              conflictAlgorithm: ConflictAlgorithm.replace);
+          return;
+        }
+
+        // Receive-only pairs never advertise local tombstones to the peer.
+        // If a legacy/local tombstone (carrying our local device counter) sits
+        // in SQLite while the peer still holds the file live, heal it to the
+        // peer's live entry so it stops fighting _peerLive. Peer-originated
+        // tombstones (no local counter) remain respected.
+        if (allowLocalTombstoneOverride &&
+            localDeviceId != null &&
+            prior.version.countFor(localDeviceId) > 0) {
+          final healed = IndexEntry(
+            relPath: remote.relPath,
+            size: remote.size,
+            mtime: remote.mtime,
+            sha256: remote.sha256,
+            version: remote.version,
+            sequence: remote.sequence > prior.sequence
+                ? remote.sequence
+                : prior.sequence,
+            deleted: false,
+            blockHashes: remote.blockHashes,
+            localSha: '',
+            localSize: -1,
+            localMtime: -1,
+          );
+          await txn.insert('files', _entryToRow(healed),
+              conflictAlgorithm: ConflictAlgorithm.replace);
+          return;
+        }
+
+        // Our tombstone dominates-or-equals this stale live peer entry. Keep
+        // deleted = 1 regardless of cross-device sequence comparison.
+        return;
+      }
+
+      // An authoritative remote tombstone (its version dominates-or-equals our
+      // live row) must persist even if the peer's per-device sequence is lower
+      // than ours; otherwise _applyRemoteTombstone removes the disk file while
+      // SQLite stays deleted = 0.
+      if (prior != null &&
+          !prior.deleted &&
+          remote.deleted &&
+          remote.version.dominatesEq(prior.version)) {
+        await txn.insert(
+          'files',
+          _entryToRow(IndexEntry(
+            relPath: remote.relPath,
+            size: remote.size,
+            mtime: remote.mtime,
+            sha256: remote.sha256,
+            version: mergedVersion,
+            sequence: remote.sequence > prior.sequence
+                ? remote.sequence
+                : prior.sequence,
+            deleted: true,
+            deletionApproved: true,
+            blockHashes: remote.blockHashes,
+            localSha: '',
+            localSize: -1,
+            localMtime: -1,
+          )),
+          conflictAlgorithm: ConflictAlgorithm.replace,
         );
-        await txn.insert('files', _entryToRow(staged),
-            conflictAlgorithm: ConflictAlgorithm.replace);
         return;
       }
 
@@ -991,6 +1084,8 @@ class IndexDb {
       // correctly applies LWW and exactly ONE side fetches.
       if (remote.sequence <= priorSeq) {
         if (prior != null &&
+            !prior.deleted &&
+            !remote.deleted &&
             remote.sha256 == prior.sha256 &&
             mergedVersion != prior.version) {
           // Same content, different origin counter — absorb without updating
@@ -999,6 +1094,15 @@ class IndexDb {
               'files', _entryToRow(prior.withVersion(mergedVersion)),
               conflictAlgorithm: ConflictAlgorithm.replace);
         }
+        return;
+      }
+
+      // Even when the peer's per-device sequence is higher, never let a
+      // strictly older live entry overwrite a newer live local version.
+      if (prior != null &&
+          !prior.deleted &&
+          !remote.deleted &&
+          prior.version.dominates(remote.version)) {
         return;
       }
 

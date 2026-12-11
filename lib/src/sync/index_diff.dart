@@ -75,20 +75,37 @@ enum NeedReason {
 List<Need> indexDiff({
   required List<IndexEntry> localLive,
   required List<IndexEntry> peerLive,
+  List<IndexEntry> localTombstones = const [],
 }) {
   final byPath = {for (final e in localLive) e.relPath: e};
+  final tombstonesByPath = {
+    for (final t in localTombstones)
+      if (t.deleted) t.relPath: t,
+  };
   final needs = <Need>[];
   for (final peer in peerLive) {
     if (peer.deleted) continue; // Phase 4 propagates deletes; ignore here.
     final mine = byPath[peer.relPath];
     if (mine == null) {
-      // I don't have it at all (or only as a tombstone, which applyRemote
-      // stores with deleted=1 and is excluded from liveSnapshot).
+      final tombstone = tombstonesByPath[peer.relPath];
+      if (tombstone != null) {
+        if (!tombstone.version.isEmpty &&
+            tombstone.version.dominatesEq(peer.version)) {
+          // Our tombstone causally dominates-or-equals the peer's live entry
+          // (peer hasn't seen our delete yet, or re-sent an older frame).
+          continue;
+        }
+        needs.add(Need(peer, reason: NeedReason.resurrection));
+        continue;
+      }
       needs.add(Need(peer, reason: NeedReason.missingLocally));
       continue;
     }
     if (mine.deleted) {
-      // Resurrection: peer has it live, my row is a tombstone.
+      if (!mine.version.isEmpty && mine.version.dominatesEq(peer.version)) {
+        continue;
+      }
+      // Resurrection: peer has a newer or concurrent live entry over my tombstone.
       needs.add(Need(peer, reason: NeedReason.resurrection));
       continue;
     }

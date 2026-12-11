@@ -49,7 +49,14 @@ enum VaultReason {
   restoreReplacement,
 }
 
-enum VaultOutcomeStatus { moved, absent, failed, invalidPath }
+enum VaultOutcomeStatus {
+  moved,
+  absent,
+  failed,
+  invalidPath,
+  deduplicated,
+  rateLimited,
+}
 
 class VaultOutcome {
   const VaultOutcome(this.status, {this.entry});

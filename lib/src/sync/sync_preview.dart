@@ -178,7 +178,11 @@ SyncPreview assembleSyncPreview({
 
   final incoming = !pair.direction.receivesChanges
       ? const <Need>[]
-      : indexDiff(localLive: inputs.localLive, peerLive: inputs.peerLive);
+      : indexDiff(
+          localLive: inputs.localLive,
+          peerLive: inputs.peerLive,
+          localTombstones: inputs.localTombstones,
+        );
   final outgoing = !pair.direction.sendsChanges
       ? const <Need>[]
       : indexDiff(localLive: inputs.peerLive, peerLive: inputs.localLive);

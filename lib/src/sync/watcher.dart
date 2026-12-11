@@ -248,10 +248,12 @@ class FolderWatcher {
       _nativeEvents?.cancel();
       _nativeEvents = root.watch(recursive: true).listen(
         (event) {
-          final rel = event.path
-              .substring(rootPath.length)
-              .replaceFirst(RegExp(r'^[\\/]'), '')
-              .replaceAll('\\', '/');
+          final rel = event.path.length >= rootPath.length
+              ? event.path
+                  .substring(rootPath.length)
+                  .replaceFirst(RegExp(r'^[\\/]'), '')
+                  .replaceAll('\\', '/')
+              : '';
           if (!_isInternalArtefact(rel)) _signalChange();
         },
         onError: (_) {
@@ -389,7 +391,9 @@ class FolderWatcher {
   /// existing minimal-dependency style of this class.
   static bool _isInternalArtefact(String rel) {
     final norm = rel.replaceAll('\\', '/');
-    return norm.startsWith('.syncstate/') ||
+    return norm == '.syncstate' ||
+        norm.startsWith('.syncstate/') ||
+        norm == '.syncversions' ||
         norm.startsWith('.syncversions/') ||
         norm.endsWith('.syncpart');
   }

@@ -310,6 +310,10 @@ class SyncEngine {
   /// tidiness/symmetry.
   final _vaultLogs = <String, VaultLog>{};
 
+  static const _vaultRateWindow = Duration(seconds: 60);
+  static const _maxVaultsPerWindow = 3;
+  final _recentVaultTimes = <String, List<DateTime>>{};
+
   /// Filesystem scanner (decoupled from sync — REDESIGN.md §(4)). One shared
   /// instance; the scanner is stateless across pairs (all per-folder state lives
   /// in the Index DB it writes to).
@@ -962,6 +966,7 @@ class SyncEngine {
       } catch (_) {}
     }
     _vaultLogs.remove(pairId); // no resource to close — just a File ref
+    _recentVaultTimes.removeWhere((k, _) => k.startsWith('$pairId|'));
     _peerLive.remove(pairId);
     _completePeerSnapshots.remove(pairId);
     _peerBaselineStarted.remove(pairId);
@@ -1083,7 +1088,16 @@ class SyncEngine {
     }
 
     final st = _states[pair.id] ??= PairSyncState(pairId: pair.id);
-    if (st.scanning) return RestoreResult.failed;
+    if (st.scanning) {
+      // A peer-index kick or background scan may briefly hold the pair's scan
+      // guard right as the user (or a caller) invokes restore; wait briefly
+      // before failing.
+      final deadline = DateTime.now().add(const Duration(seconds: 3));
+      while (st.scanning && DateTime.now().isBefore(deadline) && !_disposed) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      if (st.scanning || _disposed) return RestoreResult.failed;
+    }
     final restoreBarrier = Completer<void>();
     _restoreBarriers[pair.id] = restoreBarrier;
     st.scanning = true;
@@ -1207,6 +1221,69 @@ class SyncEngine {
     await _enforceVaultRetentionBestEffort(pair);
   }
 
+  Future<
+          ({
+            VaultOutcomeStatus? skipStatus,
+            VaultLogEntry? duplicate,
+            String? diskSha,
+          })>
+      _checkVaultGuards(FolderPair pair, String relPath, int fileSize) async {
+    final key = _blockKey(pair.id, relPath);
+    final now = DateTime.now();
+    final recent = _recentVaultTimes[key];
+    if (recent != null) {
+      recent.removeWhere((t) => now.difference(t) > _vaultRateWindow);
+      if (recent.length >= _maxVaultsPerWindow) {
+        log(
+          pair.id,
+          'Suppressed rapid repeated vaulting of $relPath '
+          '(${recent.length} versions in ${_vaultRateWindow.inSeconds}s)',
+          SyncEventLevel.warn,
+        );
+        return (
+          skipStatus: VaultOutcomeStatus.rateLimited,
+          duplicate: null,
+          diskSha: null,
+        );
+      }
+    }
+
+    String? diskSha;
+    try {
+      diskSha = await (hashFileOverride?.call(pair.localPath, relPath) ??
+          hashFile(fs, pair.localPath, relPath));
+    } catch (_) {
+      diskSha = null;
+    }
+
+    if (diskSha != null && diskSha.isNotEmpty) {
+      final vlog = await _vaultLogFor(pair);
+      final existing = await vlog.all();
+      for (final entry in existing) {
+        if (entry.relPath != relPath) continue;
+        if (entry.sizeBytes != fileSize) continue;
+        if (entry.originalSha256 != diskSha) continue;
+        if (await fs.stat(pair.localPath, entry.vaultPath) != null) {
+          return (
+            skipStatus: VaultOutcomeStatus.deduplicated,
+            duplicate: entry,
+            diskSha: diskSha,
+          );
+        }
+      }
+    }
+
+    return (skipStatus: null, duplicate: null, diskSha: diskSha);
+  }
+
+  void _recordVaultActivity(String pairId, String relPath) {
+    final key = _blockKey(pairId, relPath);
+    final now = DateTime.now();
+    final list = _recentVaultTimes.putIfAbsent(key, () => <DateTime>[]);
+    list.removeWhere((t) => now.difference(t) > _vaultRateWindow);
+    list.add(now);
+  }
+
   Future<VaultOutcome> vaultBeforeDestructiveChange({
     required FolderPair pair,
     required String relPath,
@@ -1222,7 +1299,23 @@ class SyncEngine {
       if (stat == null) {
         return const VaultOutcome(VaultOutcomeStatus.absent);
       }
+      final guard = await _checkVaultGuards(pair, relPath, stat.size);
+      if (guard.skipStatus == VaultOutcomeStatus.rateLimited) {
+        return const VaultOutcome(VaultOutcomeStatus.rateLimited);
+      }
+      if (guard.skipStatus == VaultOutcomeStatus.deduplicated) {
+        log(
+          pair.id,
+          'Skipped duplicate recovery copy of $relPath (identical content already in vault)',
+          SyncEventLevel.info,
+        );
+        return VaultOutcome(
+          VaultOutcomeStatus.deduplicated,
+          entry: guard.duplicate,
+        );
+      }
       final vaultPath = await fs.moveToVault(pair.localPath, relPath);
+      _recordVaultActivity(pair.id, relPath);
       final entry = VaultLogEntry(
         relPath: relPath,
         vaultPath: vaultPath,
@@ -1230,7 +1323,9 @@ class SyncEngine {
         sizeBytes: stat.size,
         reason: reason,
         sourcePeerId: sourcePeerId,
-        originalSha256: prior?.sha256,
+        originalSha256: (guard.diskSha != null && guard.diskSha!.isNotEmpty)
+            ? guard.diskSha
+            : prior?.sha256,
         originalVersion: prior?.version,
       );
       final vlog = await _vaultLogFor(pair);
@@ -1427,6 +1522,7 @@ class SyncEngine {
       await ctrl.close();
     }
     _serveStreams.clear();
+    _recentVaultTimes.clear();
     await _stateController.close();
     await _eventController.close();
   }
@@ -1891,6 +1987,7 @@ class SyncEngine {
           maxFileSizeBytes: pair.maxFileSizeBytes,
           onDiskSignature: _watchers[pair.id]?.seedSignature,
           authoritative: pair.direction == SyncDirection.mirrorToPeer,
+          recordTombstones: pair.direction.sendsChanges,
           emptyListingRecheckDelay: emptyListingRecheckDelay,
         ));
     _scannedPairs.add(pair.id);
@@ -2105,7 +2202,12 @@ class SyncEngine {
       needs = mirror.needs;
     } else {
       localLive = await db.localSnapshot(deviceId);
-      needs = indexDiff(localLive: localLive, peerLive: peerLive);
+      final localTombstones = await db.tombstones();
+      needs = indexDiff(
+        localLive: localLive,
+        peerLive: peerLive,
+        localTombstones: localTombstones,
+      );
     }
     if (needs.isEmpty) {
       st.lastSyncedAt = DateTime.now();
@@ -2160,7 +2262,30 @@ class SyncEngine {
         // above lets the peer compute its own need for the same file.)
         if (!pair.direction.receivesChanges) break;
         try {
+          if (pair.direction != SyncDirection.mirrorFromPeer) {
+            final currentRow = await db.get(need.relPath);
+            if (currentRow != null && currentRow.deleted) {
+              final canHeal = (!pair.direction.sendsChanges &&
+                      currentRow.version.countFor(deviceId) > 0) ||
+                  !currentRow.version.dominatesEq(need.peer.version);
+              if (!canHeal) {
+                _peerLive[pair.id]?.remove(need.relPath);
+                continue;
+              }
+              await db.applyRemote(
+                need.peer,
+                allowLocalTombstoneOverride: !pair.direction.sendsChanges,
+                localDeviceId: deviceId,
+              );
+              final refreshed = await db.get(need.relPath);
+              if (refreshed != null && refreshed.deleted) {
+                _peerLive[pair.id]?.remove(need.relPath);
+                continue;
+              }
+            }
+          }
           log(pair.id, 'V2 fetching ${need.relPath}', SyncEventLevel.info);
+          String? existingDiskSha;
           final sha = await fetchFileBlockLevel(
             fs: fs,
             rootPath: pair.localPath,
@@ -2176,23 +2301,36 @@ class SyncEngine {
               st.progress = total == 0 ? null : (done + recv / tot) / total;
               _emitProgress(st);
             },
+            shouldVault: () async {
+              final existingStat = await fs.stat(pair.localPath, need.relPath);
+              if (existingStat == null) return false;
+              final guard = await _checkVaultGuards(
+                  pair, need.relPath, existingStat.size);
+              existingDiskSha = guard.diskSha;
+              return guard.skipStatus == null;
+            },
             // Roadmap Phase 6.4 (version-restore) — best-effort, fire-and-
             // forget (same unawaited pattern already used elsewhere in this
             // file): a slow or failed catalog write must never hold up the
             // transfer this callback fires from the middle of.
-            onVaulted: (vaultPath, oldSizeBytes) => unawaited(
-              _vaultLogFor(pair).then(
-                (vlog) => vlog.record(VaultLogEntry(
-                  relPath: need.relPath,
-                  vaultPath: vaultPath,
-                  timestamp: DateTime.now(),
-                  sizeBytes: oldSizeBytes,
-                  reason: need.reason == NeedReason.concurrentPeerWins
-                      ? VaultReason.conflictReplacement
-                      : VaultReason.incomingOverwrite,
-                )),
-              ),
-            ),
+            onVaulted: (vaultPath, oldSizeBytes) {
+              _recordVaultActivity(pair.id, need.relPath);
+              unawaited(
+                _vaultLogFor(pair).then(
+                  (vlog) => vlog.record(VaultLogEntry(
+                    relPath: need.relPath,
+                    vaultPath: vaultPath,
+                    timestamp: DateTime.now(),
+                    sizeBytes: oldSizeBytes,
+                    reason: need.reason == NeedReason.concurrentPeerWins
+                        ? VaultReason.conflictReplacement
+                        : VaultReason.incomingOverwrite,
+                    sourcePeerId: session.peer.deviceId,
+                    originalSha256: existingDiskSha,
+                  )),
+                ),
+              );
+            },
           );
           // After a successful fetch the bytes on disk are guaranteed to hash to
           // `sha` (fetchFileBlockLevel verified the whole-file sha before
@@ -2222,6 +2360,7 @@ class SyncEngine {
             sha: sha,
             size: finalStat.size,
             mtime: finalStat.mtime,
+            remoteEntry: need.peer,
           );
           await transferReceipts?.upsert(TransferReceipt(
             receiptId:
@@ -3080,6 +3219,7 @@ class SyncEngine {
     }
     final restoreBarrier = _restoreBarriers[pairId];
     if (restoreBarrier != null) await restoreBarrier.future;
+    final db = await _indexDbFor(pair);
     _markPeerAccepted(pairId, session.peer.deviceId);
     final entriesRaw = msg['entries'];
     if (entriesRaw is! List) return;
@@ -3157,7 +3297,7 @@ class SyncEngine {
       // delete-counter into our row (after the merge the dominance test would
       // no longer be clean). See [_applyRemoteTombstone] for the full rule.
       if (pair.direction == SyncDirection.mirrorFromPeer) {
-        await _indexDbs[pairId]?.applyMirrorSource(entry);
+        await db.applyMirrorSource(entry);
       } else if (entry.deleted) {
         final decision = await _applyRemoteTombstone(
           pairId,
@@ -3178,7 +3318,11 @@ class SyncEngine {
         // deleteWins OR nothingToDecide: store the tombstone via applyRemote.
       }
       if (pair.direction != SyncDirection.mirrorFromPeer) {
-        await _indexDbs[pairId]?.applyRemote(entry);
+        await db.applyRemote(
+          entry,
+          allowLocalTombstoneOverride: !pair.direction.sendsChanges,
+          localDeviceId: deviceId,
+        );
       }
       if (entry.sequence > maxSeq) maxSeq = entry.sequence;
       if (entry.deleted) {
@@ -3186,6 +3330,18 @@ class SyncEngine {
         // it as a need (and so a later resurrection fetch is re-added cleanly).
         live.remove(entry.relPath);
       } else {
+        if (pair.direction != SyncDirection.mirrorFromPeer) {
+          final currentRow = await db.get(entry.relPath);
+          if (currentRow != null &&
+              currentRow.deleted &&
+              currentRow.version.dominatesEq(entry.version)) {
+            // Keep _peerLive invariant with IndexDb: never advertise a stale
+            // peer live entry against an authoritative local/peer tombstone.
+            live.remove(entry.relPath);
+            learned++;
+            continue;
+          }
+        }
         live[entry.relPath] = entry;
       }
       learned++;

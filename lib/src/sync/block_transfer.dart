@@ -110,6 +110,7 @@ Future<String> fetchFileBlockLevel({
   // overwritten by this fetch. Optional, defaults to null/no-op: every
   // pre-Phase-6 caller (and every existing test) is unaffected. See
   // _replacePartWithFinal.
+  Future<bool> Function()? shouldVault,
   void Function(String vaultPath, int oldSizeBytes)? onVaulted,
 }) async {
   relPath = requireSyncableRelativePath(relPath);
@@ -280,8 +281,14 @@ Future<String> fetchFileBlockLevel({
     return result;
   }
 
-  await _replacePartWithFinal(fs, rootPath, partRel, relPath,
-      onVaulted: onVaulted);
+  await _replacePartWithFinal(
+    fs,
+    rootPath,
+    partRel,
+    relPath,
+    shouldVault: shouldVault,
+    onVaulted: onVaulted,
+  );
   return result;
 }
 
@@ -304,6 +311,7 @@ Future<void> _replacePartWithFinal(
   String rootPath,
   String partRel,
   String relPath, {
+  Future<bool> Function()? shouldVault,
   void Function(String vaultPath, int oldSizeBytes)? onVaulted,
 }) async {
   if (fs is LocalFileSystemAccess) {
@@ -311,25 +319,28 @@ Future<void> _replacePartWithFinal(
     final dest = File(resolveLocalContainedPath(rootPath, relPath));
     await Directory(p.dirname(dest.path)).create(recursive: true);
     if (await dest.exists()) {
-      var vaulted = false;
-      Object? vaultError;
-      StackTrace? vaultStack;
-      try {
-        // Stat BEFORE vaulting: moveToVault renames the file away, so
-        // dest.length() would throw afterward.
-        final oldSize = await dest.length();
-        final vaultPath = await fs.moveToVault(rootPath, relPath);
-        vaulted = true;
-        onVaulted?.call(vaultPath, oldSize);
-      } catch (e, stack) {
-        vaultError = e;
-        vaultStack = stack;
-      }
-      // If the recovery move failed, keep the existing destination and the
-      // verified part. Deleting the old file here could lose the user's only
-      // good copy when the failure was caused by a lock or disk problem.
-      if (!vaulted && await dest.exists()) {
-        Error.throwWithStackTrace(vaultError!, vaultStack!);
+      final allowVault = shouldVault == null ? true : await shouldVault();
+      if (allowVault) {
+        var vaulted = false;
+        Object? vaultError;
+        StackTrace? vaultStack;
+        try {
+          // Stat BEFORE vaulting: moveToVault renames the file away, so
+          // dest.length() would throw afterward.
+          final oldSize = await dest.length();
+          final vaultPath = await fs.moveToVault(rootPath, relPath);
+          vaulted = true;
+          onVaulted?.call(vaultPath, oldSize);
+        } catch (e, stack) {
+          vaultError = e;
+          vaultStack = stack;
+        }
+        // If the recovery move failed, keep the existing destination and the
+        // verified part. Deleting the old file here could lose the user's only
+        // good copy when the failure was caused by a lock or disk problem.
+        if (!vaulted && await dest.exists()) {
+          Error.throwWithStackTrace(vaultError!, vaultStack!);
+        }
       }
     }
     await _withFinalizeRetries(() async {
@@ -345,18 +356,21 @@ Future<void> _replacePartWithFinal(
   }
   final existing = await fs.stat(rootPath, relPath);
   if (existing != null) {
-    try {
-      final vaultPath = await fs.moveToVault(rootPath, relPath);
-      onVaulted?.call(vaultPath, existing.size);
-    } catch (e, stack) {
-      // SAF finalization deletes/replaces an existing destination. If the
-      // recovery move failed, do not let that replacement destroy the only
-      // known-good copy; keep the verified part for a later retry instead.
-      if (fs is TemporaryFileFinalizer) {
-        Error.throwWithStackTrace(e, stack);
+    final allowVault = shouldVault == null ? true : await shouldVault();
+    if (allowVault) {
+      try {
+        final vaultPath = await fs.moveToVault(rootPath, relPath);
+        onVaulted?.call(vaultPath, existing.size);
+      } catch (e, stack) {
+        // SAF finalization deletes/replaces an existing destination. If the
+        // recovery move failed, do not let that replacement destroy the only
+        // known-good copy; keep the verified part for a later retry instead.
+        if (fs is TemporaryFileFinalizer) {
+          Error.throwWithStackTrace(e, stack);
+        }
+        // Test/custom backends that do not provide an atomic finalizer retain
+        // their legacy best-effort overwrite behavior below.
       }
-      // Test/custom backends that do not provide an atomic finalizer retain
-      // their legacy best-effort overwrite behavior below.
     }
   }
   if (fs is TemporaryFileFinalizer) {
