@@ -41,6 +41,18 @@ static std::vector<std::wstring> ParseSendArgs(int argc, wchar_t** argv) {
   return paths;
 }
 
+// Return true when launched in tray-only background mode (e.g. Windows Startup).
+static bool HasHiddenLaunchArg(int argc, wchar_t** argv) {
+  for (int i = 1; i < argc; ++i) {
+    if (_wcsicmp(argv[i], L"--background") == 0 ||
+        _wcsicmp(argv[i], L"--minimized") == 0 ||
+        _wcsicmp(argv[i], L"--tray") == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Find the first top-level Conduit window.
 // Returns NULL if none is found.
 static HWND FindExistingInstance() {
@@ -90,22 +102,25 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-  // Phase 3d: parse --send args before anything else.
+  // Phase 3d: parse --send and background-launch args before anything else.
   int argc = 0;
   wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   std::vector<std::wstring> sendPaths;
+  bool startHidden = false;
   if (argv) {
     sendPaths = ParseSendArgs(argc, argv);
+    startHidden = HasHiddenLaunchArg(argc, argv);
     LocalFree(argv);
   }
 
   // Single-instance gate. A normal second launch focuses the existing app; a
-  // Send To launch also forwards the selected paths before exiting.
+  // Send To launch forwards the selected paths; a --background launch exits
+  // quietly without stealing focus.
   HWND existing = FindExistingInstance();
   if (existing != nullptr) {
     if (!sendPaths.empty()) {
       ForwardToExistingInstance(existing, sendPaths);
-    } else {
+    } else if (!startHidden) {
       ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOWNORMAL);
       SetForegroundWindow(existing);
     }
@@ -119,6 +134,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);
+  // Keep hidden in the system tray for auto-start (--background) and --send.
+  window.SetStartHidden(startHidden);
   // Phase 3d: pass any --send paths so FlutterWindow can forward them to Dart
   // once the MethodChannel is ready.
   window.SetPendingSendPaths(sendPaths);

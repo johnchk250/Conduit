@@ -28,10 +28,16 @@ class FlutterWindow : public Win32Window {
   // Phase 3d: set pending paths from the command line (--send).
   void SetPendingSendPaths(const std::vector<std::wstring>& paths) {
     pending_send_paths_ = paths;
-    // A cold start launched by Explorer's "Send to Conduit" must keep the
-    // main Flutter window hidden — the native SendPopup reports transfer
-    // progress instead. Normal launches and tray Show still surface it.
-    show_on_first_frame_ = paths.empty();
+    // A cold start launched by Explorer's "Send to Conduit" or auto-start
+    // (--background / --minimized / --tray) must keep the main Flutter window
+    // hidden in the system tray. Normal launches and tray Show still surface it.
+    show_on_first_frame_ = !start_hidden_ && paths.empty();
+  }
+
+  // Start hidden in the system tray (used by Windows Startup auto-launch).
+  void SetStartHidden(bool hidden) {
+    start_hidden_ = hidden;
+    show_on_first_frame_ = !start_hidden_ && pending_send_paths_.empty();
   }
 
  protected:
@@ -58,10 +64,10 @@ class FlutterWindow : public Win32Window {
   std::vector<std::wstring> pending_send_paths_;
   bool is_dart_ready_ = false;
   bool share_handler_ready_ = false;
-  // True unless this cold start is itself a "Send to Conduit" delivery, in
-  // which case the first-frame callback must NOT call Show() on the main
-  // Flutter window (it stays hidden in the tray while the SendPopup reports
-  // the background transfer).
+  // True unless this cold start is a "Send to Conduit" delivery or an
+  // auto-start background launch (--background/--minimized/--tray), in which
+  // case the first-frame callback must NOT call Show() on the main window.
+  bool start_hidden_ = false;
   bool show_on_first_frame_ = true;
 
   // Phase 3d: Method channels for shell operations and sending shared files.
