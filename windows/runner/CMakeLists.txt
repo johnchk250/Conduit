@@ -40,7 +40,7 @@ target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "Comctl32.lib")
 # Phase 3d: Shell32 + Ole32 for IShellLinkW / CoCreateInstance (Send-to shortcut).
 target_link_libraries(${BINARY_NAME} PRIVATE "Shell32.lib" "Ole32.lib")
-target_link_libraries(${BINARY_NAME} PRIVATE "Bthprops.lib" "Ws2_32.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE "Bthprops.lib" "Ws2_32.lib" "Bcrypt.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.

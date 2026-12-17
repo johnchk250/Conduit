@@ -47,6 +47,7 @@ class AppNotifier {
   final _plugin = FlutterLocalNotificationsPlugin();
   bool _ready = false;
   Future<void>? _initInFlight;
+  ReceivePort? _receivePort;
 
   // Progress notifications cross a platform channel and ultimately execute
   // work on Android's main thread. A fast LAN transfer can complete dozens of
@@ -108,7 +109,9 @@ class AppNotifier {
       // Set up the background message channel port
       const portName = 'conduit_notification_port';
       IsolateNameServer.removePortNameMapping(portName);
+      _receivePort?.close();
       final receivePort = ReceivePort();
+      _receivePort = receivePort;
       IsolateNameServer.registerPortWithName(receivePort.sendPort, portName);
       receivePort.listen((dynamic message) {
         if (message is NotificationResponse) {
@@ -361,10 +364,12 @@ class AppNotifier {
   ) {
     final previous = chains[key] ?? Future<void>.value();
     late final Future<void> next;
-    next = previous.then<void>(
+    next = previous
+        .then<void>(
       (_) => operation(),
       onError: (Object _, StackTrace __) => operation(),
-    ).whenComplete(() {
+    )
+        .whenComplete(() {
       if (identical(chains[key], next)) chains.remove(key);
     });
     chains[key] = next;
@@ -478,5 +483,11 @@ class AppNotifier {
     } catch (_) {
       // Swallow — a notification failure must never break a transfer.
     }
+  }
+
+  void dispose() {
+    IsolateNameServer.removePortNameMapping('conduit_notification_port');
+    _receivePort?.close();
+    _receivePort = null;
   }
 }

@@ -166,12 +166,14 @@ class LocalFileObservation {
     required this.size,
     required this.mtime,
     required this.sha256,
+    this.blockHashes = const <String>[],
   });
 
   final String relPath;
   final int size;
   final int mtime;
   final String sha256;
+  final List<String> blockHashes;
 }
 
 /// Per-folder SQLite index — the durable source of truth for the new engine
@@ -544,16 +546,22 @@ class IndexDb {
   /// truthful witness that we hold the bytes, which is exactly the precondition
   /// for "its absence from disk is a real local delete."
   Future<Set<String>> localLivePaths(String deviceId) async {
-    final all = await liveSnapshot();
-    return all
-        .where((e) {
-          if (e.localSha.isNotEmpty) return true;
-          if (e.localSize < 0) return false;
-          final c = e.version.counts[deviceId];
-          return c != null && c > 0;
-        })
-        .map((e) => e.relPath)
-        .toSet();
+    final rows = await _db.rawQuery(
+      'SELECT path, version, local_sha, local_size FROM files WHERE deleted = 0',
+    );
+    final paths = <String>{};
+    for (final row in rows) {
+      if (((row['local_sha'] as String?) ?? '').isNotEmpty) {
+        paths.add(row['path'] as String);
+        continue;
+      }
+      if (((row['local_size'] as int?) ?? 0) < 0) continue;
+      final version = VersionVector.fromJson(
+        jsonDecode(row['version'] as String) as Map<String, dynamic>,
+      );
+      if (version.countFor(deviceId) > 0) paths.add(row['path'] as String);
+    }
+    return paths;
   }
 
   /// Record a LOCAL observation of [relPath]: the scanner saw this file on
@@ -717,6 +725,7 @@ class IndexDb {
           version:
               (prior?.version ?? const VersionVector.empty()).bump(deviceId),
           sequence: nextSequence,
+          blockHashes: observation.blockHashes,
           localSha: observation.sha256,
           localSize: observation.size,
           localMtime: observation.mtime,
@@ -751,8 +760,8 @@ class IndexDb {
           version: prior.version.bump(deviceId),
           sequence: nextSequence,
           deleted: true,
-          deletionApproved: true,
-          blockHashes: prior.blockHashes,
+          deletionApproved: authoritative,
+          blockHashes: const <String>[],
         );
         await txn.insert('files', _entryToRow(tombstone),
             conflictAlgorithm: sqf.ConflictAlgorithm.replace);
@@ -1051,8 +1060,8 @@ class IndexDb {
                 ? remote.sequence
                 : prior.sequence,
             deleted: true,
-            deletionApproved: true,
-            blockHashes: remote.blockHashes,
+            deletionApproved: remote.deletionApproved,
+            blockHashes: const <String>[],
             localSha: '',
             localSize: -1,
             localMtime: -1,
@@ -1132,8 +1141,8 @@ class IndexDb {
                   version: mergedVersion,
                   sequence: remote.sequence,
                   deleted: true,
-                  deletionApproved: true,
-                  blockHashes: remote.blockHashes,
+                  deletionApproved: remote.deletionApproved,
+                  blockHashes: const <String>[],
                   localSha: '',
                   localSize: -1,
                   localMtime: -1,
@@ -1147,8 +1156,9 @@ class IndexDb {
               version: mergedVersion,
               sequence: remote.sequence,
               deleted: remote.deleted,
-              deletionApproved: remote.deleted ? true : remote.deletionApproved,
-              blockHashes: remote.blockHashes,
+              deletionApproved: remote.deletionApproved,
+              blockHashes:
+                  remote.deleted ? const <String>[] : remote.blockHashes,
               localSha: priorLocalSha,
               localSize: prior.localSize,
               localMtime: prior.localMtime,

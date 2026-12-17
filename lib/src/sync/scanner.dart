@@ -30,12 +30,14 @@ class ScanResult {
   /// rather than blindly authorizing any additional files that disappear
   /// between the warning and the confirmation tap.
   final List<String> blockedDeletionPaths;
+  final Set<String> seenDiskPaths;
 
   ScanResult(
     this.changed,
     this.maxSequence, {
     this.blockedDeletionCount = 0,
     this.blockedDeletionPaths = const <String>[],
+    this.seenDiskPaths = const <String>{},
   });
 
   bool get isEmpty => changed.isEmpty;
@@ -102,6 +104,10 @@ class IndexScanner {
     required String deviceId,
     Future<List<FileEntry>> Function(String rootPath)? batchListWithStat,
     Future<String> Function(String rootPath, String relPath)? hashFileOverride,
+    Future<({String sha256, List<String> blockHashes})> Function(
+      String rootPath,
+      String relPath,
+    )? hashFileWithBlocksOverride,
     List<String> ignoreGlobs = const [],
     List<String> ignoreExtensions = const [],
     int? maxFileSizeBytes,
@@ -165,18 +171,32 @@ class IndexScanner {
       seenPaths.add(rel);
 
       final fingerprint = fingerprints[rel];
-      final sha = fingerprint != null &&
-              fingerprint.size == fileEntry.size &&
-              fingerprint.mtime == fileEntry.mtime
-          ? fingerprint.sha
-          : await (hashFileOverride?.call(rootPath, rel) ??
-              hashFile(fs, rootPath, rel));
+      final String sha;
+      var blockHashes = const <String>[];
+      if (fingerprint != null &&
+          fingerprint.size == fileEntry.size &&
+          fingerprint.mtime == fileEntry.mtime) {
+        sha = fingerprint.sha;
+      } else if (hashFileWithBlocksOverride != null) {
+        final hashed = await hashFileWithBlocksOverride(rootPath, rel);
+        sha = hashed.sha256;
+        blockHashes = hashed.blockHashes;
+      } else if (hashFileOverride != null) {
+        sha = await hashFileOverride(rootPath, rel);
+      } else if (fileEntry.size > (1 << 20)) {
+        final hashed = await hashFileWithBlocks(fs, rootPath, rel);
+        sha = hashed.sha256;
+        blockHashes = hashed.blockHashes;
+      } else {
+        sha = await hashFile(fs, rootPath, rel);
+      }
 
       observations.add(LocalFileObservation(
         relPath: rel,
         size: fileEntry.size,
         mtime: fileEntry.mtime,
         sha256: sha,
+        blockHashes: blockHashes,
       ));
     }
 
@@ -221,6 +241,7 @@ class IndexScanner {
       blockedDeletionCount: blockMassDeletion ? missingLocalPaths.length : 0,
       blockedDeletionPaths:
           blockMassDeletion ? List.unmodifiable(missingLocalPaths) : const [],
+      seenDiskPaths: Set.unmodifiable(seenPaths),
     );
   }
 

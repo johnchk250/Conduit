@@ -416,42 +416,46 @@ class _DiscoveredList extends StatelessWidget {
 
   Future<String?> _askPairCode(BuildContext ctx, DiscoveredPeer peer) async {
     final ctl = TextEditingController();
-    return showDialog<String>(
-      context: ctx,
-      builder: (dctx) => AlertDialog(
-        title: Text('Pair with ${peer.name}?'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'On ${peer.name}, open Conduit -> Devices -> "Pair manually", then enter the one-time pairing secret shown there.',
-              style: Theme.of(ctx).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: ctl,
-              keyboardType: TextInputType.text,
-              maxLength: 64,
-              autofocus: true,
-              decoration: const InputDecoration(
-                labelText: 'One-time pairing secret',
-                border: OutlineInputBorder(),
+    try {
+      return await showDialog<String>(
+        context: ctx,
+        builder: (dctx) => AlertDialog(
+          title: Text('Pair with ${peer.name}?'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'On ${peer.name}, open Conduit -> Devices -> "Pair manually", then enter the one-time pairing secret shown there.',
+                style: Theme.of(ctx).textTheme.bodySmall,
               ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: ctl,
+                keyboardType: TextInputType.text,
+                maxLength: 64,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: 'One-time pairing secret',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(dctx, null),
+                child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () => Navigator.pop(dctx, ctl.text.trim()),
+              child: const Text('Pair'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(dctx, null),
-              child: const Text('Cancel')),
-          FilledButton(
-            onPressed: () => Navigator.pop(dctx, ctl.text.trim()),
-            child: const Text('Pair'),
-          ),
-        ],
-      ),
-    );
+      );
+    } finally {
+      ctl.dispose();
+    }
   }
 }
 
@@ -612,6 +616,14 @@ class _ManualConnect extends StatelessWidget {
               accentColor: c.violet,
               style: GlassButtonStyle.primary,
               onTap: () => _scan(ctx, state),
+            ),
+            const SizedBox(height: 8),
+            GlassButton(
+              icon: Icons.refresh_rounded,
+              label: 'Refresh QR code',
+              accentColor: c.textSecondary,
+              style: GlassButtonStyle.outline,
+              onTap: state.invalidateQrPairingToken,
             ),
             const SizedBox(height: 8),
             GlassButton(
@@ -807,28 +819,32 @@ class _ManualConnect extends StatelessWidget {
 
   Future<String?> _askForCode(BuildContext ctx) async {
     final ctl = TextEditingController();
-    return showDialog<String>(
-      context: ctx,
-      builder: (dctx) => AlertDialog(
-        title: const Text('Enter pairing secret'),
-        content: TextField(
-          controller: ctl,
-          keyboardType: TextInputType.text,
-          maxLength: 64,
-          autofocus: true,
-          decoration:
-              const InputDecoration(labelText: 'One-time pairing secret'),
+    try {
+      return await showDialog<String>(
+        context: ctx,
+        builder: (dctx) => AlertDialog(
+          title: const Text('Enter pairing secret'),
+          content: TextField(
+            controller: ctl,
+            keyboardType: TextInputType.text,
+            maxLength: 64,
+            autofocus: true,
+            decoration:
+                const InputDecoration(labelText: 'One-time pairing secret'),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(dctx, null),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: () => Navigator.pop(dctx, ctl.text.trim()),
+                child: const Text('Connect')),
+          ],
         ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(dctx, null),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(dctx, ctl.text.trim()),
-              child: const Text('Connect')),
-        ],
-      ),
-    );
+      );
+    } finally {
+      ctl.dispose();
+    }
   }
 }
 

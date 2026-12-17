@@ -2,6 +2,7 @@ import '../sync/file_utils.dart';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:convert/convert.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
@@ -144,6 +145,11 @@ Future<Uint8List> readFileBlock(
 
 /// Optional filesystem capability for materializing a completed temporary
 /// file without copying all of its bytes through Dart.
+abstract interface class StreamingPartWriter {
+  Future<void> appendPart(String rootPath, String partRelPath, List<int> data);
+  Future<void> closePart(String rootPath, String partRelPath);
+}
+
 abstract interface class TemporaryFileFinalizer {
   Future<void> replaceFromTemporary(
     String rootPath,
@@ -166,9 +172,14 @@ class LocalFileSystemAccess
     implements
         FileSystemAccess,
         BlockFileReader,
+        StreamingPartWriter,
         TemporaryFileFinalizer,
         RootAvailabilityChecker {
   const LocalFileSystemAccess();
+
+  static final Map<String, RandomAccessFile> _openParts = {};
+  static String _partKey(String rootPath, String relPath) =>
+      '$rootPath|$relPath';
 
   @override
   bool get isAndroidSAF => false;
@@ -286,8 +297,39 @@ class LocalFileSystemAccess
   }
 
   @override
+  Future<void> appendPart(
+    String rootPath,
+    String partRelPath,
+    List<int> data,
+  ) async {
+    partRelPath = requireSafeRelativePath(partRelPath);
+    final key = _partKey(rootPath, partRelPath);
+    var raf = _openParts[key];
+    if (raf == null) {
+      final full = _containedPath(rootPath, partRelPath);
+      await Directory(p.dirname(full)).create(recursive: true);
+      raf = await File(full).open(mode: FileMode.writeOnlyAppend);
+      _openParts[key] = raf;
+    }
+    await raf.writeFrom(data);
+  }
+
+  @override
+  Future<void> closePart(String rootPath, String partRelPath) async {
+    final raf = _openParts.remove(_partKey(rootPath, partRelPath));
+    if (raf != null) {
+      try {
+        await raf.flush();
+      } finally {
+        await raf.close();
+      }
+    }
+  }
+
+  @override
   Future<bool> delete(String rootPath, String relPath) async {
     relPath = requireSafeRelativePath(relPath);
+    await closePart(rootPath, relPath);
     final file = File(_containedPath(rootPath, relPath));
     if (await file.exists()) {
       await file.delete();
@@ -322,6 +364,7 @@ class LocalFileSystemAccess
   ) async {
     temporaryRelPath = requireSafeRelativePath(temporaryRelPath);
     destinationRelPath = requireSyncableRelativePath(destinationRelPath);
+    await closePart(rootPath, temporaryRelPath);
     final source = File(_containedPath(rootPath, temporaryRelPath));
     final destination = _containedPath(rootPath, destinationRelPath);
     await Directory(p.dirname(destination)).create(recursive: true);
@@ -386,4 +429,46 @@ Future<String> hashFile(
     FileSystemAccess fs, String rootPath, String relPath) async {
   final digest = await sha256.bind(fs.openRead(rootPath, relPath)).first;
   return digest.toString();
+}
+
+Future<({String sha256, List<String> blockHashes})> hashFileWithBlocks(
+  FileSystemAccess fs,
+  String rootPath,
+  String relPath, {
+  int blockBytes = 1 << 20,
+}) async {
+  final fileAcc = AccumulatorSink<Digest>();
+  final fileSink = sha256.startChunkedConversion(fileAcc);
+  final blocks = <String>[];
+  var blockAcc = AccumulatorSink<Digest>();
+  var blockSink = sha256.startChunkedConversion(blockAcc);
+  var inBlock = 0;
+  await for (final chunk in fs.openRead(rootPath, relPath)) {
+    fileSink.add(chunk);
+    var pos = 0;
+    while (pos < chunk.length) {
+      final take = (blockBytes - inBlock).clamp(0, chunk.length - pos);
+      blockSink.add((pos == 0 && take == chunk.length)
+          ? chunk
+          : chunk.sublist(pos, pos + take));
+      inBlock += take;
+      pos += take;
+      if (inBlock == blockBytes) {
+        blockSink.close();
+        blocks.add(blockAcc.events.single.toString());
+        blockAcc = AccumulatorSink<Digest>();
+        blockSink = sha256.startChunkedConversion(blockAcc);
+        inBlock = 0;
+      }
+    }
+  }
+  if (inBlock > 0) {
+    blockSink.close();
+    blocks.add(blockAcc.events.single.toString());
+  }
+  fileSink.close();
+  return (
+    sha256: fileAcc.events.single.toString(),
+    blockHashes: blocks.length > 1 ? blocks : const <String>[],
+  );
 }

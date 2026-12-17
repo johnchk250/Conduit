@@ -213,59 +213,59 @@ Future<String> fetchFileBlockLevel({
     }
   }
 
+  final partWriter =
+      fs is StreamingPartWriter ? fs as StreamingPartWriter : null;
   topUpPipeline();
-  for (var i = startBlock; i < totalBlocks; i++) {
-    final offset = i * transferBlockSize;
-    final resp = await inFlight.removeAt(0);
-    // A slot just freed — top up immediately so the window stays full while
-    // this response is verified and written below.
-    topUpPipeline();
-    if (resp == null) {
-      throw StateError(
-          'session closed mid-fetch of $relPath at offset $offset');
+  try {
+    for (var i = startBlock; i < totalBlocks; i++) {
+      final offset = i * transferBlockSize;
+      final resp = await inFlight.removeAt(0);
+      topUpPipeline();
+      if (resp == null) {
+        throw StateError(
+            'session closed mid-fetch of $relPath at offset $offset');
+      }
+      if (resp['error'] != null) {
+        throw TerminalFetchError(relPath, resp['error'].toString());
+      }
+      final responseOffset = (resp['offset'] as num?)?.toInt();
+      if (responseOffset != null && responseOffset != offset) {
+        throw StateError(
+            'block $i ($relPath) response offset mismatch: expected $offset, got $responseOffset');
+      }
+      final data = _wireBytes(resp['data']);
+      final want = (offset + transferBlockSize > expectedSize)
+          ? expectedSize - offset
+          : transferBlockSize;
+      if (data.length != want) {
+        throw StateError(
+            'block $i ($relPath @ $offset) length mismatch: expected $want, got ${data.length}');
+      }
+      final respSha = resp['sha256'] as String?;
+      if (respSha != null || i < blockHashes.length) {
+        final actualSha = sha256.convert(data).toString();
+        if (respSha != null && respSha != actualSha) {
+          throw StateError(
+              'block $i ($relPath @ $offset) response hash mismatch: got $respSha, actual $actualSha');
+        }
+        if (i < blockHashes.length && actualSha != blockHashes[i]) {
+          throw StateError(
+              'block $i ($relPath @ $offset) hash mismatch: got $actualSha');
+        }
+      }
+      if (partWriter != null) {
+        await partWriter.appendPart(rootPath, partRel, data);
+      } else {
+        await fs.append(rootPath, partRel, data);
+      }
+      digestSink.add(data);
+      onProgress?.call(offset + data.length, expectedSize);
+      if (yieldBetweenBlocks && (i & 3) == 3) {
+        await Future<void>.delayed(Duration.zero);
+      }
     }
-    if (resp['error'] != null) {
-      throw TerminalFetchError(relPath, resp['error'].toString());
-    }
-    final responseOffset = (resp['offset'] as num?)?.toInt();
-    if (responseOffset != null && responseOffset != offset) {
-      throw StateError(
-          'block $i ($relPath) response offset mismatch: expected $offset, got $responseOffset');
-    }
-    final data = _wireBytes(resp['data']);
-    final want = (offset + transferBlockSize > expectedSize)
-        ? expectedSize - offset
-        : transferBlockSize;
-    // The response must carry exactly the bytes that were requested. A short
-    // or oversized payload would silently corrupt the assembled file (the
-    // final whole-file hash would catch it only when one is available), so
-    // treat any length mismatch as a hard protocol error.
-    if (data.length != want) {
-      throw StateError(
-          'block $i ($relPath @ $offset) length mismatch: expected $want, got ${data.length}');
-    }
-    final respSha = resp['sha256'] as String?;
-    final actualSha = sha256.convert(data).toString();
-    if (respSha != null && respSha != actualSha) {
-      throw StateError(
-          'block $i ($relPath @ $offset) response hash mismatch: got $respSha, actual $actualSha');
-    }
-    if (i < blockHashes.length && actualSha != blockHashes[i]) {
-      throw StateError(
-          'block $i ($relPath @ $offset) hash mismatch: got $actualSha');
-    }
-    await fs.append(rootPath, partRel, data);
-    digestSink.add(data);
-    onProgress?.call(offset + data.length, expectedSize);
-    // With a pipelined ad-hoc receive, several response futures and SAF writes
-    // can already be complete. Awaiting those resumes through microtasks and
-    // can starve Flutter's event queue long enough to make animations and taps
-    // visibly lag. Mobile callers opt into one event-loop yield per 1 MiB
-    // block so a pending frame gets a chance to render without changing the
-    // transfer protocol or the default sync-engine behavior.
-    if (yieldBetweenBlocks) {
-      await Future<void>.delayed(Duration.zero);
-    }
+  } finally {
+    await partWriter?.closePart(rootPath, partRel);
   }
 
   digestSink.close();

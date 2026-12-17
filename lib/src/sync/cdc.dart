@@ -228,7 +228,7 @@ class FastCdc {
       while (pos < maxPos) {
         final byteVal = data[pos];
         fingerprint =
-            ((fingerprint << 1) + _gearTable[byteVal & 0x1F]) & 0xFFFFFFFF;
+            ((fingerprint << 1) + _gearTable[byteVal & 0x7F]) & 0xFFFFFFFF;
         if ((fingerprint & mask) == 0) {
           pos++;
           break;

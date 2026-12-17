@@ -64,6 +64,10 @@ class FrameCodec {
   /// Has the underlying socket been closed? Set true in the onDone handler.
   bool _closed = false;
   bool get isClosed => _closed;
+  StreamSubscription<Uint8List>? _socketSub;
+  int _pendingReceiveFrames = 0;
+  static const int _receiveHighWaterMark = 32;
+  static const int _receiveLowWaterMark = 16;
   SecureFrameKeys? _secureKeys;
   int _sendSequence = 0;
   int _receiveSequence = 0;
@@ -94,8 +98,8 @@ class FrameCodec {
   }
 
   void listen() {
-    _socket.listen(
-      (List<int> data) => _onData(data),
+    _socketSub = _socket.listen(
+      (Uint8List data) => _onData(data),
       onError: (Object e) {
         _closed = true;
         onError?.call(e);
@@ -142,6 +146,12 @@ class FrameCodec {
       if (_raw.length < len) return;
       final raw = _raw.read(len);
       _pendingLen = null;
+      _pendingReceiveFrames++;
+      if (_pendingReceiveFrames >= _receiveHighWaterMark &&
+          _socketSub != null &&
+          !_socketSub!.isPaused) {
+        _socketSub!.pause();
+      }
       _receiveChain = _receiveChain.then((_) => _decodeFrame(raw)).catchError(
         (Object e) {
           _closed = true;
@@ -149,11 +159,19 @@ class FrameCodec {
           onError?.call(e);
           _socket.destroy();
         },
-      );
+      ).whenComplete(() {
+        _pendingReceiveFrames--;
+        if (!_closed &&
+            _pendingReceiveFrames <= _receiveLowWaterMark &&
+            _socketSub != null &&
+            _socketSub!.isPaused) {
+          _socketSub!.resume();
+        }
+      });
     }
   }
 
-  Future<void> _decodeFrame(List<int> raw) async {
+  Future<void> _decodeFrame(Uint8List raw) async {
     final keys = _secureKeys;
     List<int> clear;
     if (keys == null) {
@@ -162,13 +180,12 @@ class FrameCodec {
       if (raw.length < 1 + 8 + 16 || raw.first != 1) {
         throw const FormatException('invalid secure record');
       }
-      final header = Uint8List.fromList(raw.sublist(0, 9));
-      final sequence = ByteData.sublistView(header).getUint64(1);
+      final sequence = ByteData.sublistView(raw, 0, 9).getUint64(1);
       if (sequence != _receiveSequence) {
         throw FormatException('unexpected secure sequence: $sequence');
       }
-      final cipherText = raw.sublist(9, raw.length - 16);
-      final mac = Mac(raw.sublist(raw.length - 16));
+      final cipherText = Uint8List.sublistView(raw, 9, raw.length - 16);
+      final mac = Mac(Uint8List.sublistView(raw, raw.length - 16));
       clear = await _aead.decrypt(
         SecretBox(cipherText,
             nonce: _nonce(keys.receiveNoncePrefix, sequence), mac: mac),
@@ -200,10 +217,9 @@ class FrameCodec {
         final raw = _encodePayload(queued);
         _sentBytes += raw.length;
         _writeFrame(raw);
-        await _socket.flush();
         return;
       }
-      if (_sendSequence == 0xFFFFFFFFFFFFFFFF) {
+      if (_sendSequence >= 0x7FFFFFFFFFFFFFFF) {
         throw StateError('secure sequence exhausted');
       }
       final sequence = _sendSequence;
@@ -214,15 +230,16 @@ class FrameCodec {
         nonce: _nonce(keys.sendNoncePrefix, sequence),
         aad: _aad(keys.sendNoncePrefix, sequence, payload.length),
       );
-      final record = BytesBuilder(copy: false)
-        ..addByte(1)
-        ..add((ByteData(8)..setUint64(0, sequence)).buffer.asUint8List())
-        ..add(box.cipherText)
-        ..add(box.mac.bytes);
-      final bytes = record.takeBytes();
-      _sentBytes += bytes.length;
-      _writeFrame(bytes);
-      await _socket.flush();
+      final recordLen = 1 + 8 + box.cipherText.length + box.mac.bytes.length;
+      final frame = Uint8List(4 + recordLen);
+      final header = ByteData.sublistView(frame, 0, 13);
+      header.setUint32(0, recordLen);
+      frame[4] = 1;
+      header.setUint64(5, sequence);
+      frame.setRange(13, 13 + box.cipherText.length, box.cipherText);
+      frame.setRange(13 + box.cipherText.length, frame.length, box.mac.bytes);
+      _sentBytes += recordLen;
+      _socket.add(frame);
       _sendSequence++;
     }).catchError((Object e) {
       _closed = true;
@@ -295,7 +312,9 @@ class FrameCodec {
     _closed = true;
     try {
       await _sendChain;
+      await _socket.flush();
     } catch (_) {}
+    await _socketSub?.cancel();
     await _socket.close();
   }
 }
@@ -365,29 +384,11 @@ Future<Map<String, dynamic>> waitForMessage(
   codec.onMessage = handler;
   watchdog = Timer(timeout, () {
     if (!completer.isCompleted) {
+      if (identical(codec.onMessage, handler)) {
+        codec.onMessage = previous;
+      }
       completer.completeError(TimeoutException('timed out waiting for: $type'));
     }
   });
   return completer.future;
-}
-
-/// Determine whether the TLS connection's peer certificate fingerprint
-/// matches an expected public key. Returns true if acceptable.
-///
-/// Note: we rely on pinning at the application level via the hello/welcome
-/// handshake (which carries the ed25519 pubkey) rather than deep certificate
-/// verification. Dart's SecureSocket with a self-signed cert is used purely
-/// for transport encryption here. (Currently unused — transport is plain TCP.)
-Future<SecureServerSocket> bindSecureServer({
-  required int port,
-  required SecurityContext context,
-  Object? address,
-}) async {
-  return SecureServerSocket.bind(
-    address ?? InternetAddress.anyIPv4,
-    port,
-    context,
-    requestClientCertificate: false,
-    requireClientCertificate: false,
-  );
 }

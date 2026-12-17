@@ -54,6 +54,8 @@ android {
 
     buildTypes {
         release {
+            minifyEnabled = true
+            shrinkResources = true
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.release
             } else if (project.findProperty("conduit.allowDebugSigning") == "true") {

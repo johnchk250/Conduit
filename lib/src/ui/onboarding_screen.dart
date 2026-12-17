@@ -25,6 +25,12 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 
   static const _pageCount = 5;
 
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
   Future<void> _finish() async {
     await context.read<AppLifecycleController>().completeOnboarding();
     if (widget.reopened && mounted) Navigator.of(context).pop();

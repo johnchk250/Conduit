@@ -15,6 +15,7 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.BinaryMessenger
 import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.IdentityHashMap
@@ -49,6 +50,14 @@ object SafOps {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val channels = IdentityHashMap<BinaryMessenger, MethodChannel>()
     private val treeWatches = HashMap<String, TreeWatch>()
+    private val partStreams = HashMap<String, OutputStream>()
+
+    private fun closePartStream(tree: String, rel: String) {
+        partStreams.remove("$tree|$rel")?.let { os ->
+            try { os.flush() } catch (_: Throwable) {}
+            try { os.close() } catch (_: Throwable) {}
+        }
+    }
 
     private data class TreeWatch(
         val observer: ContentObserver,
@@ -237,6 +246,10 @@ object SafOps {
     private fun handleNow(ctx: Context, call: MethodCall, result: MethodChannel.Result) {
         try {
             when (call.method) {
+                "rootAvailable" -> {
+                    val doc = DocumentFile.fromTreeUri(ctx, Uri.parse(call.argument<String>("treeUri")!!))
+                    result.success(doc != null && doc.exists() && doc.canRead())
+                }
                 "watchTree" -> {
                     watchTree(ctx, call.argument<String>("treeUri")!!)
                     result.success(null)
@@ -300,7 +313,12 @@ object SafOps {
                             result.error("io", "cannot open input stream", null)
                             return
                         }
-                        if (offset > 0) ins.skip(offset.toLong())
+                        var remaining = offset.toLong()
+                        while (remaining > 0) {
+                            val skipped = ins.skip(remaining)
+                            if (skipped <= 0) break
+                            remaining -= skipped
+                        }
                         val buf = ByteArrayOutputStream()
                         val tmp = ByteArray(64 * 1024)
                         while (true) {
@@ -368,74 +386,93 @@ object SafOps {
                         result.error("hash_error", e.message, null)
                     }
                 }
+                "hashFileWithBlocks" -> {
+                    val tree = call.argument<String>("treeUri")!!
+                    val rel = call.argument<String>("relPath")!!
+                    val uri = resolveFile(ctx, tree, rel)
+                        ?: throw IllegalArgumentException("no such file: $rel")
+                    val blockLimit = 1024 * 1024
+                    val fileDigest = MessageDigest.getInstance("SHA-256")
+                    var blockDigest = MessageDigest.getInstance("SHA-256")
+                    val blocks = ArrayList<String>()
+                    var inBlock = 0
+                    ctx.contentResolver.openInputStream(uri).use { ins ->
+                        if (ins == null) throw IllegalStateException("cannot open input stream")
+                        val tmp = ByteArray(256 * 1024)
+                        while (true) {
+                            val n = ins.read(tmp)
+                            if (n <= 0) break
+                            fileDigest.update(tmp, 0, n)
+                            var pos = 0
+                            while (pos < n) {
+                                val take = minOf(blockLimit - inBlock, n - pos)
+                                blockDigest.update(tmp, pos, take)
+                                inBlock += take; pos += take
+                                if (inBlock == blockLimit) {
+                                    blocks.add(blockDigest.digest().joinToString("") { "%02x".format(it) })
+                                    blockDigest = MessageDigest.getInstance("SHA-256")
+                                    inBlock = 0
+                                }
+                            }
+                        }
+                    }
+                    if (inBlock > 0) blocks.add(blockDigest.digest().joinToString("") { "%02x".format(it) })
+                    result.success(mapOf(
+                        "sha256" to fileDigest.digest().joinToString("") { "%02x".format(it) },
+                        "blocks" to if (blocks.size > 1) blocks else emptyList<String>(),
+                    ))
+                }
                 "write" -> {
                     val tree = call.argument<String>("treeUri")!!
                     val rel = call.argument<String>("relPath")!!
                     val data = call.argument<ByteArray>("data")!!
-                    // ContentResolver queries plus a provider write/flush can take
-                    // tens or hundreds of milliseconds on some OEM SAF providers.
-                    // Method-channel handlers run on Android's main thread by
-                    // default, so doing this inline froze Flutter frames once per
-                    // transfer block. Keep all provider I/O on the serialized I/O
-                    // executor; result may be completed asynchronously.
-                    ioExecutor.execute {
-                        try {
-                            val name = rel.substringAfterLast('/')
-                            val parentUri = ensureParents(ctx, tree, rel)
-                            // Overwrite in place if the exact-named file exists;
-                            // only create when genuinely absent (never mints
-                            // "name (N)").
-                            val targetUri: Uri = findChildUri(ctx, parentUri, name)
-                                ?: DocumentsContract.createDocument(
-                                    ctx.contentResolver,
-                                    parentUri,
-                                    "application/octet-stream",
-                                    name
-                                ) ?: throw IllegalStateException(
-                                    "SAF createDocument returned null for '$name'"
-                                )
-                            // "wt" = open for write, truncate to zero first.
-                            ctx.contentResolver.openOutputStream(targetUri, "wt").use { os ->
-                                os?.write(data)
-                                os?.flush()
-                            }
-                            result.success(true)
-                        } catch (e: Exception) {
-                            result.error("write_error", e.message, null)
-                        }
-                    }
+                    closePartStream(tree, rel)
+                    val name = rel.substringAfterLast('/')
+                    val parentUri = ensureParents(ctx, tree, rel)
+                    val targetUri: Uri = findChildUri(ctx, parentUri, name)
+                        ?: DocumentsContract.createDocument(ctx.contentResolver, parentUri, "application/octet-stream", name)
+                        ?: throw IllegalStateException("SAF createDocument returned null for '$name'")
+                    val os = ctx.contentResolver.openOutputStream(targetUri, "wt")
+                        ?: throw IllegalStateException("SAF openOutputStream(wt) returned null for '$rel'")
+                    os.use { it.write(data); it.flush() }
+                    result.success(true)
                 }
                 "append" -> {
                     val tree = call.argument<String>("treeUri")!!
                     val rel = call.argument<String>("relPath")!!
                     val data = call.argument<ByteArray>("data")!!
-                    // Received blocks used to be opened, written, and flushed on
-                    // Android's main thread. A large transfer therefore blocked
-                    // both the native Activity and Flutter's frame delivery once
-                    // per block. Serialize the writes away from the UI thread.
-                    ioExecutor.execute {
-                        try {
-                            val name = rel.substringAfterLast('/')
-                            val parentUri = ensureParents(ctx, tree, rel)
-                            val targetUri: Uri = findChildUri(ctx, parentUri, name)
-                                ?: DocumentsContract.createDocument(
-                                    ctx.contentResolver,
-                                    parentUri,
-                                    "application/octet-stream",
-                                    name
-                                ) ?: throw IllegalStateException(
-                                    "SAF createDocument returned null for '$name'"
-                                )
-                            // "wa" = open for write, append (do NOT truncate).
-                            ctx.contentResolver.openOutputStream(targetUri, "wa").use { os ->
-                                os?.write(data)
-                                os?.flush()
-                            }
-                            result.success(true)
-                        } catch (e: Exception) {
-                            result.error("append_error", e.message, null)
-                        }
+                    val name = rel.substringAfterLast('/')
+                    val parentUri = ensureParents(ctx, tree, rel)
+                    val targetUri: Uri = findChildUri(ctx, parentUri, name)
+                        ?: DocumentsContract.createDocument(ctx.contentResolver, parentUri, "application/octet-stream", name)
+                        ?: throw IllegalStateException("SAF createDocument returned null for '$name'")
+                    val os = ctx.contentResolver.openOutputStream(targetUri, "wa")
+                        ?: throw IllegalStateException("SAF openOutputStream(wa) returned null for '$rel'")
+                    os.use { it.write(data); it.flush() }
+                    result.success(true)
+                }
+                "appendPart" -> {
+                    val tree = call.argument<String>("treeUri")!!
+                    val rel = call.argument<String>("relPath")!!
+                    val data = call.argument<ByteArray>("data")!!
+                    val key = "$tree|$rel"
+                    var os = partStreams[key]
+                    if (os == null) {
+                        val name = rel.substringAfterLast('/')
+                        val parentUri = ensureParents(ctx, tree, rel)
+                        val targetUri: Uri = findChildUri(ctx, parentUri, name)
+                            ?: DocumentsContract.createDocument(ctx.contentResolver, parentUri, "application/octet-stream", name)
+                            ?: throw IllegalStateException("SAF createDocument returned null for '$name'")
+                        os = ctx.contentResolver.openOutputStream(targetUri, "wa")
+                            ?: throw IllegalStateException("SAF openOutputStream(wa) returned null for '$rel'")
+                        partStreams[key] = os
                     }
+                    try { os.write(data) } catch (e: Exception) { closePartStream(tree, rel); throw e }
+                    result.success(true)
+                }
+                "closePart" -> {
+                    closePartStream(call.argument<String>("treeUri")!!, call.argument<String>("relPath")!!)
+                    result.success(true)
                 }
                 "replaceFromTemporary" -> {
                     val tree = call.argument<String>("treeUri")!!
@@ -443,6 +480,7 @@ object SafOps {
                         call.argument<String>("temporaryRelPath")!!
                     val destinationRel =
                         call.argument<String>("destinationRelPath")!!
+                    closePartStream(tree, temporaryRel)
                     try {
                             val sourceUri = resolveFile(ctx, tree, temporaryRel)
                                 ?: throw IllegalArgumentException(
@@ -523,6 +561,7 @@ object SafOps {
                 "delete" -> {
                     val tree = call.argument<String>("treeUri")!!
                     val rel = call.argument<String>("relPath")!!
+                    closePartStream(tree, rel)
                     val uri = resolveFile(ctx, tree, rel)
                     val ok = uri != null &&
                         DocumentsContract.deleteDocument(ctx.contentResolver, uri)
@@ -531,16 +570,16 @@ object SafOps {
                 "moveToVault" -> {
                     val tree = call.argument<String>("treeUri")!!
                     val rel = call.argument<String>("relPath")!!
-                    val stamp = android.text.format.DateFormat.format(
-                        "yyyy-MM-dd_HH-mm-ss", System.currentTimeMillis()
-                    ).toString()
+                    val nowMs = System.currentTimeMillis()
+                    val stamp = "${android.text.format.DateFormat.format("yyyy-MM-dd_HH-mm-ss", nowMs)}-${"%03d".format(nowMs % 1000)}"
                     val name = rel.substringAfterLast('/')
                     val base = name.substringBeforeLast('.', name)
                     val ext = if (name.contains('.')) "." + name.substringAfterLast('.') else ""
-                    val vaultRel = ".syncversions/${rel.substringBeforeLast('/', "")}/$base.$stamp$ext"
+                    val parentRel = rel.substringBeforeLast('/', "")
+                    val vaultRel = if (parentRel.isEmpty()) ".syncversions/$base.$stamp$ext" else ".syncversions/$parentRel/$base.$stamp$ext"
                     val srcUri = resolveFile(ctx, tree, rel)
                     if (srcUri == null) {
-                        result.success(null)
+                        result.error("not_found", "moveToVault: source missing: $rel", null)
                         return
                     }
                     val parentUri = ensureParents(ctx, tree, vaultRel)
@@ -623,42 +662,29 @@ object SafOps {
                     val uriStr = call.argument<String>("uri")!!
                     val offset = call.argument<Number>("offset")?.toLong() ?: 0L
                     val length = call.argument<Number>("length")?.toInt() ?: (1024 * 1024)
-                    // This is the phone-as-sender counterpart of append: reading
-                    // from a content provider can block unpredictably, so never do
-                    // it in the MethodChannel callback on Android's UI thread.
-                    ioExecutor.execute {
-                        try {
-                            val uri = Uri.parse(uriStr)
-                            val fast = readSharedUriBlockFast(ctx, uri, offset, length)
-                            if (fast != null) {
-                                result.success(fast)
-                            } else {
-                                ctx.contentResolver.openInputStream(uri).use { ins ->
-                                    if (ins == null) {
-                                        throw IllegalStateException(
-                                            "cannot open shared URI: $uriStr"
-                                        )
-                                    }
-                                    var remaining = offset
-                                    while (remaining > 0) {
-                                        val skipped = ins.skip(remaining)
-                                        if (skipped <= 0) break
-                                        remaining -= skipped
-                                    }
-                                    val buf = ByteArrayOutputStream(length)
-                                    val tmp = ByteArray(64 * 1024)
-                                    var toRead = length
-                                    while (toRead > 0) {
-                                        val n = ins.read(tmp, 0, minOf(tmp.size, toRead))
-                                        if (n <= 0) break
-                                        buf.write(tmp, 0, n)
-                                        toRead -= n
-                                    }
-                                    result.success(buf.toByteArray())
-                                }
+                    val uri = Uri.parse(uriStr)
+                    val fast = readSharedUriBlockFast(ctx, uri, offset, length)
+                    if (fast != null) {
+                        result.success(fast)
+                    } else {
+                        ctx.contentResolver.openInputStream(uri).use { ins ->
+                            if (ins == null) throw IllegalStateException("cannot open shared URI: $uriStr")
+                            var remaining = offset
+                            while (remaining > 0) {
+                                val skipped = ins.skip(remaining)
+                                if (skipped <= 0) break
+                                remaining -= skipped
                             }
-                        } catch (e: Exception) {
-                            result.error("shared_read_error", e.message, null)
+                            val buf = ByteArrayOutputStream(length)
+                            val tmp = ByteArray(64 * 1024)
+                            var toRead = length
+                            while (toRead > 0) {
+                                val n = ins.read(tmp, 0, minOf(tmp.size, toRead))
+                                if (n <= 0) break
+                                buf.write(tmp, 0, n)
+                                toRead -= n
+                            }
+                            result.success(buf.toByteArray())
                         }
                     }
                 }

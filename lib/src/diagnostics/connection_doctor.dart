@@ -7,6 +7,7 @@ import '../app_state.dart';
 import '../core/config_store.dart';
 import '../net/transport.dart';
 import '../protocol/wire.dart';
+import '../sync/manifest.dart';
 
 enum DiagnosticStatus { pending, ok, warning, error }
 
@@ -107,7 +108,15 @@ class ConnectionDoctor {
 
     for (final pair in appState.config.folderPairs) {
       try {
-        await appState.fs.listFiles(pair.localPath);
+        final fs = appState.fs;
+        if (fs is RootAvailabilityChecker) {
+          if (!await (fs as RootAvailabilityChecker)
+              .rootAvailable(pair.localPath)) {
+            throw FileSystemException('Folder unavailable', pair.localPath);
+          }
+        } else {
+          await fs.listFiles(pair.localPath);
+        }
         checks.add(
           DiagnosticCheck(
             id: 'folder_${pair.id}',

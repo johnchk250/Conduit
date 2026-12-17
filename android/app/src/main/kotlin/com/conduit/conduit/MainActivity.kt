@@ -304,76 +304,10 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
-        // Channel for Phone Dashboard status & alert actions (Roadmap P1 & P2)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "conduit/phone_dashboard")
-            .setMethodCallHandler { call, result ->
-                val context = applicationContext
-                when (call.method) {
-                    "getDeviceStatus" -> {
-                        try {
-                            val statusMap = mutableMapOf<String, Any>()
-                            
-                            // 1. Battery Status
-                            val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                            val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-                            val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-                            val pct = if (level >= 0 && scale > 0) (level * 100 / scale) else -1
-                            statusMap["batteryPct"] = pct
-                            
-                            val bStatus = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-                            val powerState = when (bStatus) {
-                                BatteryManager.BATTERY_STATUS_CHARGING -> "charging"
-                                BatteryManager.BATTERY_STATUS_FULL -> "full"
-                                BatteryManager.BATTERY_STATUS_DISCHARGING -> "discharging"
-                                BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "discharging"
-                                else -> "unknown"
-                            }
-                            statusMap["power"] = powerState
-                            
-                            // 2. Storage Status
-                            val filesDir = context.filesDir
-                            val stat = StatFs(filesDir.path)
-                            statusMap["storageAvailableBytes"] = stat.availableBytes
-                            statusMap["storageTotalBytes"] = stat.totalBytes
-                            
-                            // 3. Power Manager States
-                            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-                            statusMap["powerSaverMode"] = pm.isPowerSaveMode
-                            statusMap["batteryOptimizationWarning"] = !pm.isIgnoringBatteryOptimizations(context.packageName)
-                            
-                            result.success(statusMap)
-                        } catch (e: Exception) {
-                            result.error("DEVICE_STATUS_ERROR", e.message, null)
-                        }
-                    }
-                    "setPhoneAlertEnabled" -> {
-                        val enabled = call.argument<Boolean>("enabled") ?: false
-                        val prefs = context.getSharedPreferences("conduit_phone_dashboard", Context.MODE_PRIVATE)
-                        prefs.edit().putBoolean("allow_phone_alert", enabled).apply()
-                        result.success(null)
-                    }
-                    "playPhoneAlert" -> {
-                        val prefs = context.getSharedPreferences("conduit_phone_dashboard", Context.MODE_PRIVATE)
-                        val allowed = prefs.getBoolean("allow_phone_alert", true)
-                        if (!allowed) {
-                            result.success("disabled")
-                            return@setMethodCallHandler
-                        }
-                        
-                        val started = playAlertSoundAndVibration(context)
-                        if (started) {
-                            result.success("started")
-                        } else {
-                            result.success("failed")
-                        }
-                    }
-                    "stopPhoneAlert" -> {
-                        stopAlertSoundAndVibration()
-                        result.success(null)
-                    }
-                    else -> result.notImplemented()
-                }
-            }
+        ConduitEngineHost.installPhoneDashboardChannel(
+            applicationContext,
+            flutterEngine.dartExecutor.binaryMessenger,
+        )
     }
 
     // -------------------------------------------------------------------------

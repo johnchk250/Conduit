@@ -154,6 +154,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   final _discoveredPeers = _DiscoveredPeerCache();
   final List<SyncEvent> _events = [];
   final Map<String, PairSyncState> _pairStates = {};
+  StreamSubscription<PairSyncState>? _engineStateSub;
+  StreamSubscription<SyncEvent>? _engineEventSub;
 
   final Map<String, DeviceDashboardState> _dashboardStates = {};
   Map<String, DeviceDashboardState> get dashboardStates => _dashboardStates;
@@ -704,12 +706,15 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       hashFileOverride: _fs is SafFileSystemAccess
           ? (_fs as SafFileSystemAccess).hashFile
           : null,
+      hashFileWithBlocksOverride: _fs is SafFileSystemAccess
+          ? (_fs as SafFileSystemAccess).hashFileWithBlocks
+          : null,
     );
-    _engine.stateChanges.listen((s) {
+    _engineStateSub = _engine.stateChanges.listen((s) {
       _pairStates[s.pairId] = s;
       _notifyHighFrequency();
     });
-    _engine.events.listen((e) {
+    _engineEventSub = _engine.events.listen((e) {
       _events.insert(0, e);
       if (_events.length > 500) _events.removeRange(500, _events.length);
       notifyListeners();
@@ -1645,39 +1650,63 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
+  Future<void> _releaseResources({required bool stopService}) async {
     _windowsLanUpgradeTimer?.cancel();
     _windowsLanUpgradeTimer = null;
     _connectionBoostTimer?.cancel();
     _connectionBoostRetryTimer?.cancel();
+    _connectionBoostTimer = null;
+    _connectionBoostRetryTimer = null;
+    _connectionBoostUntil = null;
     _networkRecoveryTimer?.cancel();
+    _networkRecoveryTimer = null;
     _resumeProbeTimer?.cancel();
+    _resumeProbeTimer = null;
     _highFrequencyUiTimer?.cancel();
-    _syncPulse.dispose();
-    _cancelNetworkReannounces();
-    _networkingReady = false;
-    if (Platform.isAndroid) {
-      _chNetworkEvents.setMethodCallHandler(null);
+    _highFrequencyUiTimer = null;
+    _androidStatusTimer?.cancel();
+    _androidStatusTimer = null;
+    for (final t in _bluetoothDialTimers.values) {
+      t.cancel();
     }
+    _bluetoothDialTimers.clear();
+    _cancelNetworkReannounces();
+    for (final c in _pendingAlertCompleters.values) {
+      if (!c.isCompleted) c.complete('offline');
+    }
+    _pendingAlertCompleters.clear();
+    _networkingReady = false;
+    if (Platform.isAndroid) _chNetworkEvents.setMethodCallHandler(null);
+    _chShare.setMethodCallHandler(null);
+    unawaited(_engineStateSub?.cancel());
+    _engineStateSub = null;
+    unawaited(_engineEventSub?.cancel());
+    _engineEventSub = null;
     if (_supervisorInitialized) {
       _supervisor.stop();
       _supervisorInitialized = false;
     }
-    // Other late-owned resources are guaranteed only after a successful start.
-    if (!_started) {
-      super.dispose();
-      return;
-    }
-    _discovery?.stop();
-    _connections.stop();
-    _clipboard?.dispose();
     _setConnectionWakeLockEnabled(false);
-    _onTransferState(false); // cancel renewal timer + release, if held
-    _engine.dispose();
+    _onTransferState(false);
+    if (stopService) _stopBackgroundService();
+    _notifier.dispose();
+    if (!_started) return;
+    _started = false;
+    await _discovery?.stop();
+    await _bluetooth?.stop();
+    await _connections.stop();
+    _clipboard?.dispose();
+    await _engine.dispose();
     final receipts = _transferReceipts;
-    if (receipts != null) unawaited(receipts.close());
+    _transferReceipts = null;
+    if (receipts != null) await receipts.close();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_releaseResources(stopService: false));
+    _syncPulse.dispose();
     super.dispose();
   }
 
@@ -3129,33 +3158,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// also stops the foreground service so the persistent notification clears.
   Future<void> quit() async {
     try {
-      _setConnectionWakeLockEnabled(false);
-      _connectionBoostTimer?.cancel();
-      _connectionBoostRetryTimer?.cancel();
-      _connectionBoostTimer = null;
-      _connectionBoostRetryTimer = null;
-      _connectionBoostUntil = null;
-      _onTransferState(false); // cancel renewal timer + release, if held
-      for (final timer in _bluetoothDialTimers.values) {
-        timer.cancel();
-      }
-      _bluetoothDialTimers.clear();
-      _windowsLanUpgradeTimer?.cancel();
-      _windowsLanUpgradeTimer = null;
-      _stopBackgroundService();
-      if (_started) {
-        _supervisor.stop();
-        _discovery?.stop();
-        await _bluetooth?.stop();
-        _connections.stop();
-        await _engine.dispose();
-      }
+      await _releaseResources(stopService: true);
     } catch (e) {
       Diag.log('quit_error', fields: {'error': e.toString()});
-    } finally {
-      // The actual process exit is performed by the caller (main.dart /
-      // tray), because AppState shouldn't own process lifecycle. We only
-      // guarantee that everything is torn down by the time it returns.
     }
   }
 
@@ -3230,13 +3235,19 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   String?
       _cachedQrToken; // ignore: unused_field — kept for debugging/inspection
   Future<String>? _qrFuture;
+  DateTime? _qrExpiresAt;
 
   Future<String> beginQrPairing() {
-    return _qrFuture ??= _beginQrPairingImpl();
+    final exp = _qrExpiresAt;
+    if (_qrFuture == null || exp == null || dependencies.now().isAfter(exp)) {
+      _qrExpiresAt = dependencies.now().add(const Duration(seconds: 105));
+      _qrFuture = _beginQrPairingImpl();
+    }
+    return _qrFuture!;
   }
 
   Future<String> _beginQrPairingImpl() async {
-    final code = _connections.armGenericPairing();
+    final code = _connections.armQrPairing();
     final addrs = await localIpAddresses();
     final token = _discovery!.encodeConnectToken(
       address: addrs.isEmpty ? null : InternetAddress(addrs.first),
@@ -3253,6 +3264,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   void invalidateQrPairingToken() {
     _cachedQrToken = null;
     _qrFuture = null;
+    _qrExpiresAt = null;
     notifyListeners();
   }
 

@@ -112,8 +112,8 @@ class ConnectionSupervisor {
     final now = DateTime.now();
     final previous = _lastBeaconSeenAt[peer.deviceId];
     _lastBeaconSeenAt[peer.deviceId] = now;
-    final reappeared = previous == null ||
-        now.difference(previous) >= _peerReappearedAfter;
+    final reappeared =
+        previous == null || now.difference(previous) >= _peerReappearedAfter;
     if (!endpointChanged && !reappeared) return;
     _failures.remove(peer.deviceId);
     _nextAttemptAt.remove(peer.deviceId);

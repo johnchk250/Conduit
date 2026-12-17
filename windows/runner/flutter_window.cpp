@@ -1,6 +1,10 @@
 #include "flutter_window.h"
 
+#include <bcrypt.h>
+#include <fstream>
+#include <iomanip>
 #include <optional>
+#include <shlobj.h>
 #include <sstream>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -16,21 +20,37 @@ constexpr UINT kPlatformTaskMessage = WM_APP + 73;
 // so the sender includes its own PID and we verify the image path. A same-user
 // process that is not Conduit (script, browser helper, sandboxed app) is
 // rejected; UIPI already blocks lower-integrity posters.
-bool IsOwnExecutablePid(DWORD pid) {
-  if (pid == 0) return false;
-  if (pid == GetCurrentProcessId()) return true;
-  wchar_t module_path[MAX_PATH];
-  DWORD module_len = GetModuleFileNameW(nullptr, module_path, MAX_PATH);
-  if (module_len == 0 || module_len >= MAX_PATH) return false;
-  HANDLE process =
-      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-  if (process == nullptr) return false;
-  wchar_t sender_path[MAX_PATH];
-  DWORD sender_len = MAX_PATH;
-  BOOL ok = QueryFullProcessImageNameW(process, 0, sender_path, &sender_len);
-  CloseHandle(process);
-  if (!ok || sender_len == 0 || sender_len >= MAX_PATH) return false;
-  return _wcsicmp(sender_path, module_path) == 0;
+std::wstring IpcTokenFilePath() {
+  PWSTR local_appdata = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr,
+                                  &local_appdata)) || !local_appdata) return {};
+  std::wstring dir(local_appdata);
+  CoTaskMemFree(local_appdata);
+  dir += L"\\Conduit";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  return dir + L"\\ipc.token";
+}
+
+std::wstring CreateSessionIpcToken() {
+  unsigned char bytes[32] = {};
+  if (BCryptGenRandom(nullptr, bytes, sizeof(bytes),
+                      BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return {};
+  std::wostringstream out;
+  for (unsigned char b : bytes) {
+    out << std::hex << std::setw(2) << std::setfill(L'0') << static_cast<int>(b);
+  }
+  const std::wstring token = out.str();
+  const std::wstring path = IpcTokenFilePath();
+  if (!path.empty()) { std::wofstream f(path, std::ios::trunc); f << token; }
+  return token;
+}
+
+bool SendVirtualKey(WORD vk) {
+  INPUT inputs[2] = {};
+  inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = vk;
+  inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = vk;
+  inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  return SendInput(2, inputs, sizeof(INPUT)) == 2;
 }
 
 // Read a string/int/bool out of a method-call argument map, falling back to a
@@ -95,10 +115,29 @@ bool FlutterWindow::OnCreate() {
   share_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       messenger, "conduit/share_receive",
       &flutter::StandardMethodCodec::GetInstance());
+  ipc_token_ = CreateSessionIpcToken();
   bluetooth_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
           messenger, "conduit/bluetooth",
           &flutter::StandardMethodCodec::GetInstance());
+  remote_keys_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          messenger, "conduit/remote_keys",
+          &flutter::StandardMethodCodec::GetInstance());
+  remote_keys_channel_->SetMethodCallHandler(
+      [](const flutter::MethodCall<flutter::EncodableValue>& call,
+         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+        WORD vk = 0;
+        const auto& m = call.method_name();
+        if (m == "media_play_pause") vk = VK_MEDIA_PLAY_PAUSE;
+        else if (m == "media_next") vk = VK_MEDIA_NEXT_TRACK;
+        else if (m == "media_prev") vk = VK_MEDIA_PREV_TRACK;
+        else if (m == "volume_up") vk = VK_VOLUME_UP;
+        else if (m == "volume_down") vk = VK_VOLUME_DOWN;
+        else if (m == "volume_mute") vk = VK_VOLUME_MUTE;
+        if (vk == 0) { result->NotImplemented(); return; }
+        SendVirtualKey(vk) ? result->Success() : result->Error("SEND_INPUT", "SendInput failed");
+      });
   bluetooth_proxy_ = std::make_unique<BluetoothProxyWin>(
       [this](std::function<void()> task) {
         PostPlatformTask(std::move(task));
@@ -249,6 +288,8 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  const std::wstring token_path = IpcTokenFilePath();
+  if (!token_path.empty()) DeleteFileW(token_path.c_str());
   if (bluetooth_proxy_) bluetooth_proxy_->Stop();
   bluetooth_proxy_.reset();
   // Destroy the native popup (if still up) before tearing down the window.
@@ -357,8 +398,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         if (segments.empty()) {
           return TRUE;
         }
-        DWORD sender_pid = wcstoul(segments.front().c_str(), nullptr, 10);
-        if (!IsOwnExecutablePid(sender_pid)) {
+        if (ipc_token_.empty() || segments.front() != ipc_token_) {
           return TRUE;
         }
         std::vector<std::wstring> paths(segments.begin() + 1, segments.end());

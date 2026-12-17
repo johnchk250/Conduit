@@ -1,8 +1,10 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
 #include <windows.h>
+#include <shlobj.h>
 #include <shlwapi.h>  // StrStrW
 
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -74,9 +76,23 @@ static HWND FindExistingInstance() {
 // hidden and drives the native SendPopup (send_popup.cpp) for progress, so
 // the user only ever sees the small transfer notification. The plain
 // (non-send) second-launch path in wWinMain keeps the show/focus behavior.
+static std::wstring ReadSessionIpcToken() {
+  PWSTR local_appdata = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr,
+                                  &local_appdata)) || !local_appdata) return {};
+  std::wstring path(local_appdata);
+  CoTaskMemFree(local_appdata);
+  path += L"\\Conduit\\ipc.token";
+  std::wifstream file(path);
+  std::wstring token;
+  std::getline(file, token);
+  return token;
+}
+
 static void ForwardToExistingInstance(HWND existing,
                                       const std::vector<std::wstring>& paths) {
-  std::wstring encoded = std::to_wstring(GetCurrentProcessId());
+  std::wstring encoded = ReadSessionIpcToken();
+  if (encoded.empty()) return;
   for (const auto& path : paths) {
     encoded += L'\x1F';
     encoded += path;

@@ -23,6 +23,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Bluetooth Classic RFCOMM transport exposed to Dart as loopback TCP. */
@@ -267,7 +269,9 @@ object BluetoothProxy {
                     throw IllegalStateException("Bluetooth connection timed out")
                 }
                 main.removeCallbacks(timeout)
-                localServer = ServerSocket(0, 1, LOOPBACK_IPV4)
+                localServer = ServerSocket(0, 1, LOOPBACK_IPV4).apply {
+                    soTimeout = 10_000
+                }
                 bridges.add(localServer)
                 val port = localServer.localPort
                 responded = true
@@ -295,12 +299,24 @@ object BluetoothProxy {
                     tcpNoDelay = true
                 }
                 val device = bluetooth.remoteDevice
-                emit("incomingProxy", mapOf(
-                    "sourcePort" to local.localPort,
-                    "id" to device.address,
-                ))
-                // Ensure Dart registers the source-port mapping before hello bytes flow.
-                Thread.sleep(100)
+                val registered = CountDownLatch(1)
+                main.post {
+                    val ch = channel
+                    if (ch == null) {
+                        registered.countDown()
+                    } else {
+                        ch.invokeMethod(
+                            "incomingProxy",
+                            mapOf("sourcePort" to local.localPort, "id" to device.address),
+                            object : MethodChannel.Result {
+                                override fun success(result: Any?) = registered.countDown()
+                                override fun error(code: String, msg: String?, details: Any?) = registered.countDown()
+                                override fun notImplemented() = registered.countDown()
+                            },
+                        )
+                    }
+                }
+                registered.await(2, TimeUnit.SECONDS)
                 bridge(bluetooth, local)
             } catch (t: Throwable) {
                 closeQuietly(bluetooth)

@@ -4,7 +4,6 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:uuid/uuid.dart';
 
@@ -40,7 +39,7 @@ const int _adHocPipelineDepth = 8;
 /// Splitting hashless ad-hoc offers into 256-KiB requests keeps each individual
 /// CPU burst short enough for frames and taps to be serviced between blocks.
 /// Eight pipelined requests still keep up to 2 MiB in flight on a fast LAN.
-const int _adHocRequestBlockSize = 256 * 1024;
+const int _adHocRequestBlockSize = blockSize;
 
 /// Metadata about an incoming file offer, kept on the receiver side while the
 /// transfer is in flight. Never surfaces to the UI (auto-receive — no dialog).
@@ -96,9 +95,7 @@ class _OutboundOffer {
   /// Returns bytes [offset, offset+length) from the file source.
   /// May be async (SAF URI or file I/O).
   final Future<List<int>> Function(int offset, int length) readBlock;
-
-  // Serve stream: the first fileOfferBlock request spawns a serve loop
-  // draining this; subsequent requests for the same offer land here.
+  final Future<void> Function()? onDispose;
   final StreamController<Map<String, dynamic>> serveCtrl =
       StreamController<Map<String, dynamic>>();
 
@@ -109,6 +106,7 @@ class _OutboundOffer {
     required this.peerId,
     required this.session,
     required this.readBlock,
+    this.onDispose,
   });
 
   void pause() {
@@ -370,16 +368,20 @@ class AdHocFileSend {
   }) async {
     final file = File(filePath);
     final fileSize = await file.length();
+    RandomAccessFile? raf;
     return _sendFromBlockReader(
       session: session,
       fileName: fileName,
       fileSize: fileSize,
       readBlock: (offset, length) async {
-        final buf = <int>[];
-        await for (final chunk in file.openRead(offset, offset + length)) {
-          buf.addAll(chunk);
-        }
-        return buf;
+        raf ??= await file.open();
+        await raf!.setPosition(offset);
+        return raf!.read(length);
+      },
+      onDispose: () async {
+        final handle = raf;
+        raf = null;
+        if (handle != null) await handle.close();
       },
       onSendComplete: onSendComplete,
       onProgress: onProgress,
@@ -400,6 +402,7 @@ class AdHocFileSend {
     required String fileName,
     required int fileSize,
     required Future<List<int>> Function(int offset, int length) readBlock,
+    Future<void> Function()? onDispose,
     void Function(bool success)? onSendComplete,
     void Function(int sent, int total)? onProgress,
     bool waitForCompletion = false,
@@ -413,6 +416,7 @@ class AdHocFileSend {
       peerId: session.peer.deviceId,
       session: session,
       readBlock: readBlock,
+      onDispose: onDispose,
     );
     _outbound[offerId] = offer;
     await _writeReceipt(TransferReceipt(
@@ -475,8 +479,13 @@ class AdHocFileSend {
   ) async {
     var bytesSent = 0;
     var completed = fileSize == 0;
+    final inFlightWrites = <Future<void>>[];
     try {
-      await for (final req in offer.serveCtrl.stream) {
+      final stream = offer.serveCtrl.stream.timeout(
+        const Duration(seconds: 45),
+        onTimeout: (sink) => sink.close(),
+      );
+      await for (final req in stream) {
         final reqOffset = (req['offset'] as num?)?.toInt() ?? 0;
         final reqSize = (req['size'] as num?)?.toInt() ?? blockSize;
         if (session.isClosed || offer.canceled) break;
@@ -497,16 +506,18 @@ class AdHocFileSend {
           await offer.waitIfPaused();
           final blockBytes = await offer.readBlock(reqOffset, reqSize);
           if (offer.canceled || session.isClosed) break;
-          final blockSha = sha256.convert(blockBytes).toString();
-          await session.sendAsync({
+          final writeFuture = session.sendAsync({
             't': Msg.fileOfferData,
             'offerId': offer.offerId,
             'name': fileName,
             'offset': reqOffset,
             'length': blockBytes.length,
-            'sha256': blockSha,
             'data': blockBytes,
           });
+          inFlightWrites.add(writeFuture);
+          if (inFlightWrites.length >= 4) {
+            await inFlightWrites.removeAt(0);
+          }
           bytesSent += blockBytes.length;
           onProgress?.call(bytesSent, fileSize);
           // Close the serve stream after the last block so the loop exits.
@@ -526,6 +537,7 @@ class AdHocFileSend {
           });
         }
       }
+      if (inFlightWrites.isNotEmpty) await Future.wait(inFlightWrites);
       if (completed) {
         final supportsReceipt =
             session.features.contains('transfer_receipt_v1');
@@ -577,12 +589,22 @@ class AdHocFileSend {
           onLog('Ad-hoc send rejected or failed: $fileName', isError: true);
         }
       } else {
+        final early =
+            offer.receipt.isCompleted ? await offer.receipt.future : null;
+        final status = switch (early) {
+          'rejected' => TransferStatus.rejected,
+          'cancelled' => TransferStatus.cancelled,
+          'failed' => TransferStatus.failed,
+          _ => TransferStatus.interrupted,
+        };
         onSendComplete?.call(false);
         await _updateReceipt(
           offer.offerId,
           TransferDirection.outgoing,
-          status: TransferStatus.interrupted,
-          failureCode: TransferFailureCode.sessionLost,
+          status: status,
+          failureCode: early == null
+              ? TransferFailureCode.sessionLost
+              : TransferFailureCode.unknown,
           completed: true,
         );
         await notifier.cancelSendProgress(fileName);
@@ -601,6 +623,10 @@ class AdHocFileSend {
       );
       await notifier.cancelSendProgress(fileName);
       onLog('Ad-hoc send error for $fileName: $e', isError: true);
+    } finally {
+      try {
+        await offer.onDispose?.call();
+      } catch (_) {}
     }
   }
 
@@ -623,7 +649,7 @@ class AdHocFileSend {
       onLog('fileOffer missing offerId or name — dropped', isError: true);
       return;
     }
-    if (!isSafeFileName(name) || size < 0) {
+    if (!isSyncableRelativePath(name) || size < 0) {
       onLog('fileOffer has an unsafe name or size - dropped', isError: true);
       _sendReceipt(
         session,
@@ -794,6 +820,7 @@ class AdHocFileSend {
         requestBlockSize:
             offer.blockHashes.isEmpty ? _adHocRequestBlockSize : blockSize,
         yieldBetweenBlocks: Platform.isAndroid,
+        shouldVault: () async => false,
       );
 
       onLog(
@@ -1010,6 +1037,7 @@ class AdHocFileSend {
       return;
     }
     offer.receipt.complete(status);
+    if (status != 'stored') offer.cancel();
   }
 
   void _sendReceipt(

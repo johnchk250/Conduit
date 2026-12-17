@@ -269,168 +269,174 @@ class _FolderPairsScreenState extends State<FolderPairsScreen> {
     final pathCtl = TextEditingController(text: existing?.localPath ?? '');
     var direction = existing?.direction ?? SyncDirection.twoWay;
 
-    await showDialog<void>(
-      context: ctx,
-      builder: (dctx) => StatefulBuilder(
-        builder: (sctx, setState) => AlertDialog(
-          title:
-              Text(existing == null ? 'Add synced folder' : 'Edit folder pair'),
-          content: SizedBox(
-            width: 460,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                TextField(
-                  controller: nameCtl,
-                  decoration: const InputDecoration(
-                      labelText: 'Name', hintText: 'e.g. Work Documents'),
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: pathCtl,
-                        readOnly: true,
-                        decoration: InputDecoration(
-                          labelText: isAndroid
-                              ? 'Folder (SAF tree URI)'
-                              : 'Folder path',
-                          hintText:
-                              isAndroid ? 'Tap browse to pick' : 'D:\\Sync',
+    try {
+      await showDialog<void>(
+        context: ctx,
+        builder: (dctx) => StatefulBuilder(
+          builder: (sctx, setState) => AlertDialog(
+            title: Text(
+                existing == null ? 'Add synced folder' : 'Edit folder pair'),
+            content: SizedBox(
+              width: 460,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: nameCtl,
+                    decoration: const InputDecoration(
+                        labelText: 'Name', hintText: 'e.g. Work Documents'),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: pathCtl,
+                          readOnly: true,
+                          decoration: InputDecoration(
+                            labelText: isAndroid
+                                ? 'Folder (SAF tree URI)'
+                                : 'Folder path',
+                            hintText:
+                                isAndroid ? 'Tap browse to pick' : 'D:\\Sync',
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        String? path;
-                        if (isAndroid) {
-                          path = await SafFileSystemAccess.pickTree();
-                        } else {
-                          path = await FilePicker.platform.getDirectoryPath();
-                        }
-                        if (path != null) {
-                          pathCtl.text = path;
-                          if (nameCtl.text.isEmpty) {
-                            nameCtl.text =
-                                path.split(Platform.pathSeparator).last;
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          String? path;
+                          if (isAndroid) {
+                            path = await SafFileSystemAccess.pickTree();
+                          } else {
+                            path = await FilePicker.platform.getDirectoryPath();
                           }
-                          setState(() {});
-                        }
-                      },
-                      icon: const Icon(Icons.folder_open),
-                      label: const Text('Browse'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                SyncDirectionDropdownField(
-                  value: direction,
-                  onChanged: (value) => setState(() => direction = value),
-                ),
-                const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  initialValue:
-                      availablePeers.any((peer) => peer.deviceId == peerId)
-                          ? peerId
-                          : null,
-                  decoration: const InputDecoration(
-                    labelText: 'Destination device',
-                    helperText: 'Choose the device explicitly for this folder.',
+                          if (path != null) {
+                            pathCtl.text = path;
+                            if (nameCtl.text.isEmpty) {
+                              nameCtl.text =
+                                  path.split(Platform.pathSeparator).last;
+                            }
+                            setState(() {});
+                          }
+                        },
+                        icon: const Icon(Icons.folder_open),
+                        label: const Text('Browse'),
+                      ),
+                    ],
                   ),
-                  items: availablePeers
-                      .map(
-                        (peer) => DropdownMenuItem(
-                          value: peer.deviceId,
-                          child: Text(peer.name),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (value) => setState(() => peerId = value),
-                ),
-              ],
+                  const SizedBox(height: 12),
+                  SyncDirectionDropdownField(
+                    value: direction,
+                    onChanged: (value) => setState(() => direction = value),
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    initialValue:
+                        availablePeers.any((peer) => peer.deviceId == peerId)
+                            ? peerId
+                            : null,
+                    decoration: const InputDecoration(
+                      labelText: 'Destination device',
+                      helperText:
+                          'Choose the device explicitly for this folder.',
+                    ),
+                    items: availablePeers
+                        .map(
+                          (peer) => DropdownMenuItem(
+                            value: peer.deviceId,
+                            child: Text(peer.name),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (value) => setState(() => peerId = value),
+                  ),
+                ],
+              ),
             ),
-          ),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(sctx),
-                child: const Text('Cancel')),
-            if (existing != null)
-              FilledButton(
-                onPressed: () async {
-                  final name = nameCtl.text.trim();
-                  final path = pathCtl.text.trim();
-                  if (name.isEmpty || path.isEmpty || peerId == null) {
-                    ScaffoldMessenger.of(ctx).showSnackBar(
-                      const SnackBar(
-                        content: Text(
-                          'Please provide a name, folder, and destination.',
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(sctx),
+                  child: const Text('Cancel')),
+              if (existing != null)
+                FilledButton(
+                  onPressed: () async {
+                    final name = nameCtl.text.trim();
+                    final path = pathCtl.text.trim();
+                    if (name.isEmpty || path.isEmpty || peerId == null) {
+                      ScaffoldMessenger.of(ctx).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                            'Please provide a name, folder, and destination.',
+                          ),
                         ),
+                      );
+                      return;
+                    }
+                    await state.updateFolderPair(
+                      existing.id,
+                      FolderPairDraft(
+                        name: name,
+                        localPath: path,
+                        direction: direction,
+                        peerDeviceId: peerId!,
+                        ignoreGlobs: existing.ignoreGlobs,
+                        ignoreExtensions: existing.ignoreExtensions,
+                        maxFileSizeBytes: existing.maxFileSizeBytes,
                       ),
                     );
-                    return;
-                  }
-                  await state.updateFolderPair(
-                    existing.id,
-                    FolderPairDraft(
-                      name: name,
-                      localPath: path,
-                      direction: direction,
-                      peerDeviceId: peerId!,
-                      ignoreGlobs: existing.ignoreGlobs,
-                      ignoreExtensions: existing.ignoreExtensions,
-                      maxFileSizeBytes: existing.maxFileSizeBytes,
-                    ),
-                  );
-                  if (sctx.mounted) Navigator.pop(sctx);
-                },
-                child: const Text('Save'),
-              )
-            else
-              FilledButton.icon(
-                onPressed: availablePeers.isNotEmpty
-                    ? () async {
-                        final name = nameCtl.text.trim();
-                        final path = pathCtl.text.trim();
-                        if (name.isEmpty || path.isEmpty || peerId == null) {
-                          ScaffoldMessenger.of(ctx).showSnackBar(
-                            const SnackBar(
-                              content: Text(
-                                'Please provide a name, folder, and destination.',
+                    if (sctx.mounted) Navigator.pop(sctx);
+                  },
+                  child: const Text('Save'),
+                )
+              else
+                FilledButton.icon(
+                  onPressed: availablePeers.isNotEmpty
+                      ? () async {
+                          final name = nameCtl.text.trim();
+                          final path = pathCtl.text.trim();
+                          if (name.isEmpty || path.isEmpty || peerId == null) {
+                            ScaffoldMessenger.of(ctx).showSnackBar(
+                              const SnackBar(
+                                content: Text(
+                                  'Please provide a name, folder, and destination.',
+                                ),
                               ),
+                            );
+                            return;
+                          }
+                          final pair = await state.createFolderPair(
+                            FolderPairDraft(
+                              name: name,
+                              localPath: path,
+                              direction: direction,
+                              peerDeviceId: peerId!,
                             ),
                           );
-                          return;
+                          // Send the invite so the peer can pick its own folder.
+                          state.invitePeerToFolder(pair.id);
+                          if (sctx.mounted) {
+                            Navigator.pop(sctx);
+                            ScaffoldMessenger.of(ctx).showSnackBar(
+                              const SnackBar(
+                                  content: Text(
+                                      'Invite sent. Waiting for the other device.')),
+                            );
+                          }
                         }
-                        final pair = await state.createFolderPair(
-                          FolderPairDraft(
-                            name: name,
-                            localPath: path,
-                            direction: direction,
-                            peerDeviceId: peerId!,
-                          ),
-                        );
-                        // Send the invite so the peer can pick its own folder.
-                        state.invitePeerToFolder(pair.id);
-                        if (sctx.mounted) {
-                          Navigator.pop(sctx);
-                          ScaffoldMessenger.of(ctx).showSnackBar(
-                            const SnackBar(
-                                content: Text(
-                                    'Invite sent. Waiting for the other device.')),
-                          );
-                        }
-                      }
-                    : null,
-                icon: const Icon(Icons.send),
-                label: const Text('Send to peer'),
-              ),
-          ],
+                      : null,
+                  icon: const Icon(Icons.send),
+                  label: const Text('Send to peer'),
+                ),
+            ],
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      nameCtl.dispose();
+      pathCtl.dispose();
+    }
   }
 }
 
@@ -1455,97 +1461,103 @@ class _PairDetailScreenState extends State<_PairDetailScreen> {
           : '',
     );
 
-    await showDialog<void>(
-      context: ctx,
-      builder: (dctx) => AlertDialog(
-        title: const Text('Ignore rules'),
-        content: SizedBox(
-          width: 460,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'Matching files are never synced. Files already synced when '
-                'a rule is added keep their last-synced copy on both '
-                'devices — they are frozen in place, not deleted.',
-                style: TextStyle(fontSize: 12),
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: globsCtl,
-                maxLines: 3,
-                decoration: const InputDecoration(
-                  labelText: 'Glob patterns (one per line)',
-                  hintText: 'node_modules/**\n*.tmp',
-                  border: OutlineInputBorder(),
+    try {
+      await showDialog<void>(
+        context: ctx,
+        builder: (dctx) => AlertDialog(
+          title: const Text('Ignore rules'),
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Matching files are never synced. Files already synced when '
+                  'a rule is added keep their last-synced copy on both '
+                  'devices — they are frozen in place, not deleted.',
+                  style: TextStyle(fontSize: 12),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: extCtl,
-                maxLines: 2,
-                decoration: const InputDecoration(
-                  labelText: 'Extensions (one per line)',
-                  hintText: '.tmp\n.log',
-                  border: OutlineInputBorder(),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: globsCtl,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: 'Glob patterns (one per line)',
+                    hintText: 'node_modules/**\n*.tmp',
+                    border: OutlineInputBorder(),
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: sizeCtl,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Max file size in MB (blank = no limit)',
-                  border: OutlineInputBorder(),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: extCtl,
+                  maxLines: 2,
+                  decoration: const InputDecoration(
+                    labelText: 'Extensions (one per line)',
+                    hintText: '.tmp\n.log',
+                    border: OutlineInputBorder(),
+                  ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 12),
+                TextField(
+                  controller: sizeCtl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Max file size in MB (blank = no limit)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              final globs = globsCtl.text
-                  .split('\n')
-                  .map((s) => s.trim())
-                  .where((s) => s.isNotEmpty)
-                  .toList();
-              final exts = extCtl.text
-                  .split('\n')
-                  .map((s) => s.trim())
-                  .where((s) => s.isNotEmpty)
-                  .toList();
-              final sizeText = sizeCtl.text.trim();
-              int? maxBytes;
-              if (sizeText.isNotEmpty) {
-                final mb = double.tryParse(sizeText);
-                if (mb == null || mb <= 0) {
-                  ScaffoldMessenger.of(ctx).showSnackBar(
-                    const SnackBar(
-                        content: Text('Max file size must be a positive '
-                            'number, or left blank.')),
-                  );
-                  return;
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final globs = globsCtl.text
+                    .split('\n')
+                    .map((s) => s.trim())
+                    .where((s) => s.isNotEmpty)
+                    .toList();
+                final exts = extCtl.text
+                    .split('\n')
+                    .map((s) => s.trim())
+                    .where((s) => s.isNotEmpty)
+                    .toList();
+                final sizeText = sizeCtl.text.trim();
+                int? maxBytes;
+                if (sizeText.isNotEmpty) {
+                  final mb = double.tryParse(sizeText);
+                  if (mb == null || mb <= 0) {
+                    ScaffoldMessenger.of(ctx).showSnackBar(
+                      const SnackBar(
+                          content: Text('Max file size must be a positive '
+                              'number, or left blank.')),
+                    );
+                    return;
+                  }
+                  maxBytes = (mb * 1024 * 1024).round();
                 }
-                maxBytes = (mb * 1024 * 1024).round();
-              }
-              await state.updateIgnoreRules(
-                pair.id,
-                ignoreGlobs: globs,
-                ignoreExtensions: exts,
-                maxFileSizeBytes: maxBytes,
-              );
-              if (dctx.mounted) Navigator.pop(dctx);
-            },
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
+                await state.updateIgnoreRules(
+                  pair.id,
+                  ignoreGlobs: globs,
+                  ignoreExtensions: exts,
+                  maxFileSizeBytes: maxBytes,
+                );
+                if (dctx.mounted) Navigator.pop(dctx);
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      globsCtl.dispose();
+      extCtl.dispose();
+      sizeCtl.dispose();
+    }
   }
 }

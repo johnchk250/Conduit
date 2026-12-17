@@ -16,6 +16,7 @@ import 'block_transfer.dart';
 import 'delete_safety.dart';
 import 'file_utils.dart';
 import 'file_send.dart';
+import 'ignore_rules.dart';
 import 'index_diff.dart';
 import 'manifest.dart';
 import 'scanner.dart';
@@ -27,7 +28,7 @@ import '../transfers/transfer_receipt.dart';
 
 /// Conservative folder-sync transfer pipeline. This changes only block request
 /// scheduling; reconciliation, index state, and conflict resolution stay as-is.
-const int _syncPipelineDepth = 4;
+const int _syncPipelineDepth = 8;
 
 class _IndexSendResult {
   const _IndexSendResult(this.sent, this.maxSequence);
@@ -172,6 +173,7 @@ class SyncEngine {
     this.onLanCandidates,
     this.batchListWithStat,
     this.hashFileOverride,
+    this.hashFileWithBlocksOverride,
   });
 
   final FileSystemAccess fs;
@@ -250,6 +252,10 @@ class SyncEngine {
   final Future<List<FileEntry>> Function(String rootPath)? batchListWithStat;
   final Future<String> Function(String rootPath, String relPath)?
       hashFileOverride;
+  final Future<({String sha256, List<String> blockHashes})> Function(
+    String rootPath,
+    String relPath,
+  )? hashFileWithBlocksOverride;
 
   /// Ad-hoc file send / auto-receive handler (Roadmap Phase 3a). Set by
   /// [AppState] after construction. Null until initialised. The three
@@ -415,6 +421,7 @@ class SyncEngine {
   /// triggers queued while a scan was in progress.
   final _activeReconcileSessions = <String, PeerSession?>{};
   final _pendingReconcileReasons = <String, Set<ReconcileReason>>{};
+  final _indexFrameQueues = <String, Future<void>>{};
   final _restoreBarriers = <String, Completer<void>>{};
   final _lastProgressEmit = <String, DateTime>{};
 
@@ -498,15 +505,26 @@ class SyncEngine {
   List<String> pendingDeletionApprovalPathsFor(String pairId) =>
       List.unmodifiable(_pendingApprovalPaths[pairId] ?? const <String>[]);
 
-  Future<void> _refreshPendingApprovalBacklog(FolderPair pair) async {
+  Future<void> _refreshPendingApprovalBacklog(
+    FolderPair pair, {
+    Set<String>? diskPaths,
+  }) async {
     final db = await _indexDbFor(pair);
-    final candidates = <String>[];
-    for (final t in await db.tombstones()) {
-      if (!t.deleted || t.deletionApproved) continue;
-      if (!isSyncableRelativePath(t.relPath)) continue;
-      if (await fs.stat(pair.localPath, t.relPath) != null) continue;
-      candidates.add(t.relPath);
+    final unapproved = (await db.tombstones())
+        .where((t) =>
+            t.deleted &&
+            !t.deletionApproved &&
+            isSyncableRelativePath(t.relPath))
+        .toList(growable: false);
+    if (unapproved.isEmpty) {
+      _pendingApprovalPaths.remove(pair.id);
+      return;
     }
+    final liveDisk = diskPaths ?? await _currentDiskPathSet(pair.localPath);
+    final candidates = <String>[
+      for (final t in unapproved)
+        if (!liveDisk.contains(t.relPath)) t.relPath,
+    ];
     candidates.sort();
     if (candidates.isEmpty) {
       _pendingApprovalPaths.remove(pair.id);
@@ -986,6 +1004,7 @@ class SyncEngine {
     _sentSeq.removeWhere((k, _) => k.endsWith('|$pairId'));
     _activeReconcileSessions.remove(pairId);
     _pendingReconcileReasons.remove(pairId);
+    _indexFrameQueues.remove(pairId);
     // Drop any in-flight block fetches/serve streams for this pair.
     final blockKeys =
         _blockSinks.keys.where((k) => k.startsWith('$pairId|')).toList();
@@ -1173,16 +1192,45 @@ class SyncEngine {
   ) async {
     final temporaryRelPath = '$destinationRelPath$syncPartSuffix';
     await fs.delete(rootPath, temporaryRelPath);
+    final partWriter =
+        fs is StreamingPartWriter ? fs as StreamingPartWriter : null;
     var wrote = false;
-    await for (final chunk in fs.openRead(rootPath, sourceRelPath)) {
-      if (!wrote) {
-        await fs.write(rootPath, temporaryRelPath, chunk);
-        wrote = true;
+    try {
+      if (fs is BlockFileReader) {
+        final total = (await fs.stat(rootPath, sourceRelPath))?.size ?? 0;
+        var offset = 0;
+        while (offset < total) {
+          final want =
+              (total - offset) > blockSize ? blockSize : (total - offset);
+          final chunk =
+              await readFileBlock(fs, rootPath, sourceRelPath, offset, want);
+          if (chunk.isEmpty) break;
+          if (partWriter != null) {
+            await partWriter.appendPart(rootPath, temporaryRelPath, chunk);
+          } else if (!wrote) {
+            await fs.write(rootPath, temporaryRelPath, chunk);
+          } else {
+            await fs.append(rootPath, temporaryRelPath, chunk);
+          }
+          wrote = true;
+          offset += chunk.length;
+        }
       } else {
-        await fs.append(rootPath, temporaryRelPath, chunk);
+        await for (final chunk in fs.openRead(rootPath, sourceRelPath)) {
+          if (partWriter != null) {
+            await partWriter.appendPart(rootPath, temporaryRelPath, chunk);
+          } else if (!wrote) {
+            await fs.write(rootPath, temporaryRelPath, chunk);
+          } else {
+            await fs.append(rootPath, temporaryRelPath, chunk);
+          }
+          wrote = true;
+        }
       }
+      if (!wrote) await fs.write(rootPath, temporaryRelPath, const <int>[]);
+    } finally {
+      await partWriter?.closePart(rootPath, temporaryRelPath);
     }
-    if (!wrote) await fs.write(rootPath, temporaryRelPath, const <int>[]);
 
     if (fs is TemporaryFileFinalizer) {
       await (fs as TemporaryFileFinalizer).replaceFromTemporary(
@@ -1982,6 +2030,7 @@ class SyncEngine {
           deviceId: deviceId,
           batchListWithStat: batchListWithStat,
           hashFileOverride: hashFileOverride,
+          hashFileWithBlocksOverride: hashFileWithBlocksOverride,
           ignoreGlobs: pair.ignoreGlobs,
           ignoreExtensions: pair.ignoreExtensions,
           maxFileSizeBytes: pair.maxFileSizeBytes,
@@ -2007,7 +2056,7 @@ class SyncEngine {
       _localDeletionHolds.remove(pair.id);
       _localDeletionHoldPaths.remove(pair.id);
     }
-    await _refreshPendingApprovalBacklog(pair);
+    await _refreshPendingApprovalBacklog(pair, diskPaths: scan.seenDiskPaths);
 
     if (session == null) {
       // No peer: the DB is now current. Needs/fetch can't run without a peer.
@@ -2187,8 +2236,15 @@ class SyncEngine {
     // also admitted localSha-confirmed rows, a fetched file stayed excluded
     // forever because a pure fetch never adds our counter, so it was re-
     // fetched every reconcile — the WAL-churn / watcher loop).
-    final peerLive = _peerLive[pair.id]?.values.toList(growable: false) ??
-        const <IndexEntry>[];
+    final peerLive = (_peerLive[pair.id]?.values ?? const <IndexEntry>[])
+        .where((e) => !matchesIgnoreRule(
+              e.relPath,
+              sizeBytes: e.size,
+              globs: pair.ignoreGlobs,
+              extensions: pair.ignoreExtensions,
+              maxFileSizeBytes: pair.maxFileSizeBytes,
+            ))
+        .toList(growable: false);
     late final List<IndexEntry> localLive;
     late final List<Need> needs;
     var removedReplicaFiles = 0;
@@ -2461,6 +2517,15 @@ class SyncEngine {
     for (final diskEntry in diskEntries) {
       final relPath = diskEntry.relPath.replaceAll('\\', '/');
       if (!isSyncableRelativePath(relPath)) continue;
+      if (matchesIgnoreRule(
+        relPath,
+        sizeBytes: diskEntry.size,
+        globs: pair.ignoreGlobs,
+        extensions: pair.ignoreExtensions,
+        maxFileSizeBytes: pair.maxFileSizeBytes,
+      )) {
+        continue;
+      }
 
       final source = sourceByPath[relPath];
       if (source == null) {
@@ -3073,7 +3138,7 @@ class SyncEngine {
       // reply) and is exempt from the generation guard at the top of this method.
       case Msg.index:
       case Msg.indexUpdate:
-        await _handleIndexFrame(session, msg);
+        await _enqueueIndexFrame(session, msg);
         break;
       case Msg.indexRequest:
         await _handleIndexRequest(session, msg);
@@ -3204,6 +3269,26 @@ class SyncEngine {
   ///      get computed and fetches run. We only kick on a real advance to
   ///      avoid an infinite advertise↔kick ping-pong (both peers otherwise
   ///      re-advertise empty deltas forever in response to each other's kicks).
+  Future<void> _enqueueIndexFrame(
+    PeerSession session,
+    Map<String, dynamic> msg,
+  ) {
+    final pairId = msg['pairId'] as String?;
+    if (pairId == null) return Future<void>.value();
+    final previous = _indexFrameQueues[pairId] ?? Future<void>.value();
+    late final Future<void> next;
+    next = previous
+        .catchError((Object _) {})
+        .then((_) => _handleIndexFrame(session, msg))
+        .whenComplete(() {
+      if (identical(_indexFrameQueues[pairId], next)) {
+        _indexFrameQueues.remove(pairId);
+      }
+    });
+    _indexFrameQueues[pairId] = next;
+    return next;
+  }
+
   Future<void> _handleIndexFrame(
     PeerSession session,
     Map<String, dynamic> msg,
@@ -3563,10 +3648,21 @@ class SyncEngine {
   /// its version-vector duel (the concurrent-edit case never stored a
   /// tombstone — see [_applyRemoteTombstone]), so every tombstone here is an
   /// authoritative delete whose bytes we are contractually allowed to remove.
+  Future<Set<String>> _currentDiskPathSet(String rootPath) async {
+    if (batchListWithStat != null) {
+      final entries = await batchListWithStat!(rootPath);
+      return {for (final e in entries) e.relPath.replaceAll('\\', '/')};
+    }
+    final files = await fs.listFiles(rootPath);
+    return {for (final rel in files) rel.replaceAll('\\', '/')};
+  }
+
   Future<void> _propagateRemoteDeletes(FolderPair pair) async {
     final db = _indexDbs[pair.id];
     if (db == null) return;
     final tombstones = await db.tombstones();
+    if (tombstones.isEmpty) return;
+    final liveDisk = await _currentDiskPathSet(pair.localPath);
     final pending = <IndexEntry>[];
     for (final t in tombstones) {
       if (!isSyncableRelativePath(t.relPath)) {
@@ -3574,8 +3670,7 @@ class SyncEngine {
             SyncEventLevel.warn);
         continue;
       }
-      final stat = await fs.stat(pair.localPath, t.relPath);
-      if (stat == null) continue; // already gone — nothing to do
+      if (!liveDisk.contains(t.relPath)) continue;
       pending.add(t);
     }
     final approvedPending = pending

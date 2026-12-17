@@ -30,6 +30,7 @@ class DesktopTray with TrayListener {
   DesktopTray._(this._context);
   factory DesktopTray.forApp(BuildContext context) => DesktopTray._(context);
 
+  static bool _initialized = false;
   final BuildContext _context;
   bool _paused = false;
   bool _quitting = false;
@@ -37,6 +38,15 @@ class DesktopTray with TrayListener {
   /// Install the close-to-tray guard + tray icon. Call once after the app is
   /// running (e.g. from the Dashboard's first frame). Idempotent.
   Future<void> init() async {
+    if (_initialized) return;
+    _initialized = true;
+    final state = _context.read<AppState>();
+    _paused = state.isStarted && state.isPaused;
+    state.addListener(() {
+      if (!state.isStarted || state.isPaused == _paused) return;
+      _paused = state.isPaused;
+      unawaited(_rebuildMenu());
+    });
     final closeHandler = _CloseHandler(_context);
     await windowManager.ensureInitialized();
     await windowManager.setPreventClose(true);
@@ -71,7 +81,16 @@ class DesktopTray with TrayListener {
       final y = prefs.getDouble('window_y');
       final w = prefs.getDouble('window_width');
       final h = prefs.getDouble('window_height');
-      if (x != null && y != null && w != null && h != null) {
+      if (x != null &&
+          y != null &&
+          w != null &&
+          h != null &&
+          w >= 480 &&
+          h >= 360 &&
+          x >= -4000 &&
+          x <= 8000 &&
+          y >= -2000 &&
+          y <= 4000) {
         await windowManager.setBounds(Rect.fromLTWH(x, y, w, h));
       } else {
         // Nothing saved yet — match the native runner's own default size

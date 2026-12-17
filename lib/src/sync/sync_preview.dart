@@ -3,6 +3,7 @@ import 'dart:collection';
 import '../net/transport.dart';
 import '../protocol/wire.dart';
 import '../storage/index_db.dart';
+import 'ignore_rules.dart';
 import 'index_diff.dart';
 
 enum SyncPreviewFreshness {
@@ -176,11 +177,20 @@ SyncPreview assembleSyncPreview({
     );
   }
 
+  final allowedPeerLive = inputs.peerLive
+      .where((e) => !matchesIgnoreRule(
+            e.relPath,
+            sizeBytes: e.size,
+            globs: pair.ignoreGlobs,
+            extensions: pair.ignoreExtensions,
+            maxFileSizeBytes: pair.maxFileSizeBytes,
+          ))
+      .toList(growable: false);
   final incoming = !pair.direction.receivesChanges
       ? const <Need>[]
       : indexDiff(
           localLive: inputs.localLive,
-          peerLive: inputs.peerLive,
+          peerLive: allowedPeerLive,
           localTombstones: inputs.localTombstones,
         );
   final outgoing = !pair.direction.sendsChanges

@@ -17,8 +17,10 @@ class SafFileSystemAccess
     implements
         FileSystemAccess,
         FileSystemChangeSource,
+        StreamingPartWriter,
         TemporaryFileFinalizer,
-        BlockFileReader {
+        BlockFileReader,
+        RootAvailabilityChecker {
   const SafFileSystemAccess();
 
   static final _treeChanges = StreamController<String>.broadcast();
@@ -27,6 +29,19 @@ class SafFileSystemAccess
 
   @override
   bool get isAndroidSAF => true;
+
+  @override
+  Future<bool> rootAvailable(String rootPath) async {
+    try {
+      return await _chSaf.invokeMethod<bool>(
+            'rootAvailable',
+            {'treeUri': rootPath},
+          ) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
 
   static void _ensureChangeHandler() {
     if (_changeHandlerInstalled) return;
@@ -140,6 +155,20 @@ class SafFileSystemAccess
     }))!;
   }
 
+  Future<({String sha256, List<String> blockHashes})> hashFileWithBlocks(
+    String rootPath,
+    String relPath,
+  ) async {
+    relPath = requireSyncableRelativePath(relPath);
+    final res = await _chSaf.invokeMapMethod<String, dynamic>(
+      'hashFileWithBlocks',
+      {'treeUri': rootPath, 'relPath': relPath},
+    );
+    if (res == null) throw StateError('hashFileWithBlocks returned null');
+    final blocks = (res['blocks'] as List?)?.cast<String>() ?? const <String>[];
+    return (sha256: res['sha256'] as String, blockHashes: blocks);
+  }
+
   @override
   Stream<List<int>> openRead(String rootPath, String relPath,
       [int offset = 0]) async* {
@@ -191,6 +220,29 @@ class SafFileSystemAccess
   }
 
   @override
+  Future<void> appendPart(
+    String rootPath,
+    String partRelPath,
+    List<int> data,
+  ) async {
+    partRelPath = requireSafeRelativePath(partRelPath);
+    await _chSaf.invokeMethod('appendPart', {
+      'treeUri': rootPath,
+      'relPath': partRelPath,
+      'data': data is Uint8List ? data : Uint8List.fromList(data),
+    });
+  }
+
+  @override
+  Future<void> closePart(String rootPath, String partRelPath) async {
+    partRelPath = requireSafeRelativePath(partRelPath);
+    await _chSaf.invokeMethod('closePart', {
+      'treeUri': rootPath,
+      'relPath': partRelPath,
+    });
+  }
+
+  @override
   Future<void> replaceFromTemporary(
     String rootPath,
     String temporaryRelPath,
@@ -218,11 +270,14 @@ class SafFileSystemAccess
   @override
   Future<String> moveToVault(String rootPath, String relPath) async {
     relPath = requireSyncableRelativePath(relPath);
-    final res = await _chSaf.invokeMethod('moveToVault', {
+    final res = await _chSaf.invokeMethod<String>('moveToVault', {
       'treeUri': rootPath,
       'relPath': relPath,
     });
-    return res as String;
+    if (res == null || res.isEmpty) {
+      throw StateError('moveToVault: source missing for $relPath');
+    }
+    return res;
   }
 
   /// Open a received file in the system viewer (used by notification tap).

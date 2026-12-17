@@ -41,6 +41,11 @@ Future<void> _logCrash(Object error, StackTrace stack,
         : await getApplicationSupportDirectory();
     if (!await dir.exists()) await dir.create(recursive: true);
     final file = File(p.join(dir.path, 'crash_log.txt'));
+    if (await file.exists() && await file.length() > 512 * 1024) {
+      final prev = File(p.join(dir.path, 'crash_log.prev.txt'));
+      if (await prev.exists()) await prev.delete();
+      await file.rename(prev.path);
+    }
     final entry = StringBuffer()
       ..writeln('--- ${DateTime.now().toIso8601String()} [$source] ---')
       ..writeln(error.toString())

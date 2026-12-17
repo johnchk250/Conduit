@@ -46,6 +46,7 @@ class _PendingPairCode {
   final String code;
   final String? boundPubKey;
   final DateTime expiresAt;
+  bool inUse = false;
 }
 
 /// One established connection with a paired peer. Owns the socket + codec.
@@ -242,6 +243,14 @@ class PeerSession {
     if (codec.isClosed || _onHeartbeatDead == null) {
       _heartbeat?.cancel();
       _heartbeat = null;
+      return;
+    }
+    if (codec.shouldRefreshKeys) {
+      Diag.session('session_key_refresh_threshold',
+          peer: peer.deviceId, session: generation);
+      _heartbeat?.cancel();
+      _heartbeat = null;
+      _onHeartbeatDead?.call();
       return;
     }
     _missed++;
@@ -594,10 +603,19 @@ class PeerConnectionManager {
     // secret so the welcome can carry a responder-side proof of it (see
     // _responderPairingProof).
     String? acceptedPairingSecret;
+    _PendingPairCode? claimedPairCode;
     if (!isAlreadyPaired) {
       final pending = _pendingIncomingPairCode;
       final proof = hello['pairingProof'] as String?;
+      if (pending != null && DateTime.now().isAfter(pending.expiresAt)) {
+        _pendingIncomingPairCode = null;
+        await codec.send(
+            {'t': Msg.error, 'message': 'pairing required: code expired'});
+        await socket.close();
+        return;
+      }
       if (pending == null ||
+          pending.inUse ||
           proof == null ||
           !_constantTimeEquals(
             proof,
@@ -610,18 +628,13 @@ class PeerConnectionManager {
         await socket.close();
         return;
       }
-      if (DateTime.now().isAfter(pending.expiresAt)) {
-        _pendingIncomingPairCode = null;
-        await codec.send(
-            {'t': Msg.error, 'message': 'pairing required: code expired'});
-        await socket.close();
-        return;
-      }
       if (pending.boundPubKey != null && peerPubKey != pending.boundPubKey) {
         await codec.send({'t': Msg.error, 'message': 'pubkey mismatch'});
         await socket.close();
         return;
       }
+      pending.inUse = true;
+      claimedPairCode = pending;
       acceptedPairingSecret = pending.code;
     } else {
       if (peerPubKey != known.publicKeyB64) {
@@ -710,35 +723,45 @@ class PeerConnectionManager {
     welcome['signature'] = SecureHandshake.sign(identity, transcript);
     codec.send(welcome);
 
-    final finish = await waitForMessage(codec, 'secure_finish',
-        timeout: const Duration(seconds: 10));
-    if (!SecureHandshake.verify(
-      identity,
-      transcript,
-      finish['signature'] as String,
-      peerPubKey,
-    )) {
-      throw StateError('secure handshake signature mismatch');
+    late final Map<String, dynamic> finish;
+    late final Map<String, dynamic> secureConfirm;
+    try {
+      finish = await waitForMessage(codec, 'secure_finish',
+          timeout: const Duration(seconds: 10));
+      if (!SecureHandshake.verify(
+        identity,
+        transcript,
+        finish['signature'] as String,
+        peerPubKey,
+      )) {
+        throw StateError('secure handshake signature mismatch');
+      }
+      final keys = await SecureHandshake.deriveKeys(
+        local: secureOffer,
+        remoteEphemeralKey: hello['ephemeralKey'] as String,
+        transcriptHash: transcript,
+        initiator: false,
+      );
+      codec.send({'t': 'secure_switch'});
+      codec.enableSecurity(keys);
+      secureConfirm = await waitForMessage(
+        codec,
+        'secure_confirm',
+        timeout: const Duration(seconds: 10),
+      );
+    } catch (_) {
+      claimedPairCode?.inUse = false;
+      rethrow;
     }
-    final keys = await SecureHandshake.deriveKeys(
-      local: secureOffer,
-      remoteEphemeralKey: hello['ephemeralKey'] as String,
-      transcriptHash: transcript,
-      initiator: false,
-    );
-    codec.send({'t': 'secure_switch'});
-    codec.enableSecurity(keys);
-    final secureConfirm = await waitForMessage(
-      codec,
-      'secure_confirm',
-      timeout: const Duration(seconds: 10),
-    );
     final peerListenPort = _validListenPort(secureConfirm['listenPort']);
     codec.send({
       't': 'secure_confirmed',
       'listenPort': listenPort,
     });
-    if (!isAlreadyPaired) _pendingIncomingPairCode = null;
+    if (claimedPairCode != null &&
+        identical(_pendingIncomingPairCode, claimedPairCode)) {
+      _pendingIncomingPairCode = null;
+    }
 
     final peer = PairedPeer(
       deviceId: peerDeviceId,
@@ -821,6 +844,18 @@ class PeerConnectionManager {
 
   String armGenericPairing() {
     final code = _newPairingSecret();
+    _pendingIncomingPairCode = _PendingPairCode(
+      code: code,
+      boundPubKey: null,
+      expiresAt: DateTime.now().add(_pairCodeTtl),
+    );
+    return code;
+  }
+
+  /// 256-bit single-use random secret for QR pairing.
+  String armQrPairing() {
+    final bytes = List<int>.generate(32, (_) => _rand.nextInt(256));
+    final code = base64UrlEncode(bytes).replaceAll('=', '');
     _pendingIncomingPairCode = _PendingPairCode(
       code: code,
       boundPubKey: null,
@@ -1115,12 +1150,11 @@ class PeerConnectionManager {
     //    back to layer 1 only, preserving compatibility.
     if (hello['pairingProof'] != null && pairCode != null) {
       final responderProof = welcome['pairingProof'] as String?;
-      if (responderProof != null) {
-        final expectedProof = _responderPairingProof(pairCode, hello, welcome);
-        if (!_constantTimeEquals(responderProof, expectedProof)) {
-          throw StateError(
-              'pairing proof mismatch: the responder does not know the pairing code');
-        }
+      final expectedProof = _responderPairingProof(pairCode, hello, welcome);
+      if (responderProof == null ||
+          !_constantTimeEquals(responderProof, expectedProof)) {
+        throw StateError(
+            'pairing proof mismatch: the responder failed pairing authentication');
       }
     }
 

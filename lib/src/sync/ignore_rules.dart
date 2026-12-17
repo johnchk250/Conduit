@@ -52,8 +52,9 @@ bool matchesIgnoreRule(
   if (extensions.isNotEmpty) {
     final lower = norm.toLowerCase();
     for (final ext in extensions) {
-      if (ext.isEmpty) continue;
-      if (lower.endsWith(ext.toLowerCase())) return true;
+      final t = ext.trim().toLowerCase();
+      if (t.isEmpty) continue;
+      if (lower.endsWith(t.startsWith('.') ? t : '.$t')) return true;
     }
   }
 
@@ -65,9 +66,14 @@ bool matchesIgnoreRule(
   return false;
 }
 
+final Map<String, RegExp> _globCache = {};
+
 bool _matchesGlob(String pattern, String path) {
   final normPattern = pattern.replaceAll('\\', '/');
-  final regex = RegExp('^${_globToRegexBody(normPattern)}\$');
+  final regex = _globCache.putIfAbsent(
+    normPattern,
+    () => RegExp('^${_globToRegexBody(normPattern)}\$'),
+  );
   if (regex.hasMatch(path)) return true;
   // No '/' in the pattern → also try matching just the basename, at any
   // depth (see class doc for why: this is what makes `*.tmp` work anywhere

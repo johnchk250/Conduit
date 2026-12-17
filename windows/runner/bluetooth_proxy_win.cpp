@@ -8,6 +8,8 @@
 #include <bluetoothapis.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <iomanip>
 #include <memory>
@@ -171,6 +173,21 @@ class Bridge : public std::enable_shared_from_this<Bridge> {
     std::thread([self] { self->Copy(self->local_, self->bluetooth_); }).detach();
   }
 
+  void Close() {
+    if (closed_.exchange(true)) return;
+    SOCKET bt = INVALID_SOCKET;
+    SOCKET loc = INVALID_SOCKET;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      bt = bluetooth_;
+      loc = local_;
+      bluetooth_ = INVALID_SOCKET;
+      local_ = INVALID_SOCKET;
+    }
+    CloseSocket(bt);
+    CloseSocket(loc);
+  }
+
  private:
   void Copy(SOCKET from, SOCKET to) {
     std::vector<char> bytes(32 * 1024);
@@ -190,17 +207,37 @@ class Bridge : public std::enable_shared_from_this<Bridge> {
     Close();
   }
 
-  void Close() {
-    if (closed_.exchange(true)) return;
-    CloseSocket(bluetooth_);
-    CloseSocket(local_);
-    bluetooth_ = INVALID_SOCKET;
-    local_ = INVALID_SOCKET;
-  }
-
+  std::mutex mutex_;
   SOCKET bluetooth_ = INVALID_SOCKET;
   SOCKET local_ = INVALID_SOCKET;
   std::atomic<bool> closed_{false};
+};
+
+struct ProxySharedState {
+  std::atomic<bool> alive{true};
+  std::mutex bridges_mutex;
+  std::vector<std::weak_ptr<Bridge>> bridges;
+
+  void Register(const std::shared_ptr<Bridge>& bridge) {
+    std::lock_guard<std::mutex> lock(bridges_mutex);
+    if (!alive.load()) {
+      bridge->Close();
+      return;
+    }
+    bridges.push_back(bridge);
+  }
+
+  void Shutdown() {
+    alive.store(false);
+    std::vector<std::weak_ptr<Bridge>> snapshot;
+    {
+      std::lock_guard<std::mutex> lock(bridges_mutex);
+      snapshot.swap(bridges);
+    }
+    for (const auto& weak_bridge : snapshot) {
+      if (auto bridge = weak_bridge.lock()) bridge->Close();
+    }
+  }
 };
 }  // namespace
 
@@ -233,6 +270,8 @@ class BluetoothProxyWin::Impl {
 
   void Stop() {
     if (!running_.exchange(false) && server_ == INVALID_SOCKET) return;
+    shared_->Shutdown();
+    stop_cv_.notify_all();
     if (service_registered_) {
       WSASetServiceW(&service_query_, RNRSERVICE_DELETE, 0);
       service_registered_ = false;
@@ -250,7 +289,8 @@ class BluetoothProxyWin::Impl {
   void Connect(const std::string& endpoint_id,
                std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
     const auto dispatch = dispatch_;
-    std::thread([endpoint_id, result = std::move(result), dispatch] {
+    const auto shared = shared_;
+    std::thread([endpoint_id, result = std::move(result), dispatch, shared] {
       BTH_ADDR address = 0;
       ULONG channel = 0;
       if (!ParseEndpoint(endpoint_id, &address, &channel)) {
@@ -280,14 +320,28 @@ class BluetoothProxyWin::Impl {
         dispatch([result] { result->Error("BLUETOOTH_CONNECT", "Could not create loopback bridge"); });
         return;
       }
-      dispatch([result, port = local.port] { result->Success(flutter::EncodableValue(port)); });
-      SOCKET dart = accept(local.socket, nullptr, nullptr);
-      CloseSocket(local.socket);
-      if (dart == INVALID_SOCKET) {
+      if (!shared->alive.load()) {
+        CloseSocket(local.socket);
         CloseSocket(bluetooth);
         return;
       }
-      std::make_shared<Bridge>(bluetooth, dart)->Start();
+      dispatch([result, port = local.port] { result->Success(flutter::EncodableValue(port)); });
+      fd_set readable;
+      FD_ZERO(&readable);
+      FD_SET(local.socket, &readable);
+      timeval accept_timeout{};
+      accept_timeout.tv_sec = 10;
+      const int ready = select(0, &readable, nullptr, nullptr, &accept_timeout);
+      SOCKET dart = ready > 0 ? accept(local.socket, nullptr, nullptr) : INVALID_SOCKET;
+      CloseSocket(local.socket);
+      if (dart == INVALID_SOCKET || !shared->alive.load()) {
+        CloseSocket(dart);
+        CloseSocket(bluetooth);
+        return;
+      }
+      auto bridge = std::make_shared<Bridge>(bluetooth, dart);
+      shared->Register(bridge);
+      bridge->Start();
     }).detach();
   }
 
@@ -360,26 +414,41 @@ class BluetoothProxyWin::Impl {
 
   void ProxyIncoming(SOCKET bluetooth, BTH_ADDR address) {
     const int dart_port = dart_port_;
-    std::thread([this, bluetooth, address, dart_port] {
+    const auto shared = shared_;
+    const auto dispatch = dispatch_;
+    const auto emit = emit_;
+    std::thread([shared, dispatch, emit, bluetooth, address, dart_port] {
       int source_port = 0;
       SOCKET dart = ConnectLoopback(dart_port, &source_port);
-      if (dart == INVALID_SOCKET) {
+      if (dart == INVALID_SOCKET || !shared->alive.load()) {
+        CloseSocket(dart);
         CloseSocket(bluetooth);
         return;
       }
       flutter::EncodableMap args = {
           {flutter::EncodableValue("sourcePort"), flutter::EncodableValue(source_port)},
           {flutter::EncodableValue("id"), flutter::EncodableValue(EndpointId(address))}};
-      dispatch_([this, args] { emit_("incomingProxy", flutter::EncodableValue(args)); });
+      dispatch([shared, emit, args] {
+        if (shared->alive.load()) emit("incomingProxy", flutter::EncodableValue(args));
+      });
       Sleep(100);
-      std::make_shared<Bridge>(bluetooth, dart)->Start();
+      if (!shared->alive.load()) {
+        CloseSocket(dart);
+        CloseSocket(bluetooth);
+        return;
+      }
+      auto bridge = std::make_shared<Bridge>(bluetooth, dart);
+      shared->Register(bridge);
+      bridge->Start();
     }).detach();
   }
 
   void DiscoverLoop() {
     while (running_) {
       DiscoverOnce();
-      for (int i = 0; i < 30 && running_; ++i) Sleep(1000);
+      std::unique_lock<std::mutex> lock(stop_mutex_);
+      stop_cv_.wait_for(lock, std::chrono::seconds(30),
+                        [this] { return !running_.load(); });
     }
   }
 
@@ -429,6 +498,10 @@ class BluetoothProxyWin::Impl {
   SOCKADDR_BTH service_address_{};
   CSADDR_INFO service_csaddr_{};
   WSAQUERYSETW service_query_{};
+  std::shared_ptr<ProxySharedState> shared_ =
+      std::make_shared<ProxySharedState>();
+  std::mutex stop_mutex_;
+  std::condition_variable stop_cv_;
   std::thread accept_thread_;
   std::thread discovery_thread_;
 };

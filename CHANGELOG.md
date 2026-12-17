@@ -6,6 +6,8 @@ versioning for published application releases.
 
 ## [Unreleased]
 
+- Added a **Refresh QR code** action and 105-second expiry window for QR pairing
+  tokens, backed by a dedicated 256-bit single-use QR secret.
 - Added a **Custom time** shutdown timer to the Remote screen: enter any delay
   from 1 to 1440 minutes. The PC validates `shutdown_<minutes>` strictly
   against that range instead of a fixed list. Both the phone and the PC must
@@ -38,6 +40,9 @@ versioning for published application releases.
 
 ### Pairing
 
+- Locked in-flight single-use pairing codes (`inUse`) to reject concurrent
+  handshake attempts and enforced responder-side pairing proof verification when
+  a pairing proof is sent.
 - Added manual LAN pairing for when UDP discovery is unavailable: enter a
   peer's address directly and complete the same authenticated secure-welcome
   handshake discovery would normally provide.
@@ -47,6 +52,12 @@ versioning for published application releases.
 
 ### Performance and battery
 
+- Added streaming `.syncpart` file/SAF writes (`StreamingPartWriter`) and native
+  single-pass SAF file+block hashing (`hashFileWithBlocks`) to reduce open/close
+  and hashing overhead on large transfers, increased the sync pipeline depth to
+  8, and raised ad-hoc block requests to 1 MiB.
+- Added socket read backpressure, coalesced encrypted frame writes, and
+  automatic session refresh before 64-bit sequence exhaustion in `FrameCodec`.
 - Reduced Android SAF battery use by making provider notifications the primary
   sync trigger, removing the duplicate periodic reconciliation timer, changing
   the normal recursive fallback scan from 15 minutes to 4 hours, disabling
@@ -78,6 +89,10 @@ versioning for published application releases.
 
 ### Synchronization
 
+- Serialized incoming `index` / `index_update` frames per pair, enforced
+  folder ignore rules on `mirrorFromPeer` disk/peer comparisons and sync
+  preview, and fixed `FastCdc` gear-table indexing and SAF `moveToVault`
+  root-path handling.
 - Replaced full periodic SAF folder rescans with event-led watching via
   Android content observers (registered on both the tree and child-documents
   URIs, since providers differ in which one they notify), keeping the old
@@ -95,6 +110,11 @@ versioning for published application releases.
 
 ### Cross-device tools
 
+- Added native Win32 `SendInput` support (`conduit/remote_keys`) for remote
+  media and volume actions on Windows.
+- Moved the `conduit/phone_dashboard` channel (battery/storage status and phone
+  alert sound/vibration) into `ConduitEngineHost` so background-service engines
+  can handle dashboard and alert requests without a live `MainActivity`.
 - Added a pull-based clipboard refresh: a clipboard-enabled peer can now ask a
   connected peer to (re-)send its current clipboard, closing a gap where
   enabling clipboard sync after the other side had already copied something
@@ -114,6 +134,15 @@ versioning for published application releases.
   Activity attaches to a retained Flutter engine, so Dart re-announces
   readiness to the new channel host and any shares queued by the previous
   Activity instance are still flushed.
+
+### Security and platform hardening
+
+- Replaced sender-PID inspection on Windows single-instance `WM_COPYDATA`
+  forwarding with a random per-session IPC token (`%LOCALAPPDATA%\Conduit\ipc.token`).
+- Hardened Windows and Android Bluetooth proxy lifecycle management and accept
+  timeouts, enabled R8 minification/resource shrinking for Android release
+  builds, set `android:allowBackup="false"`, added 512 KiB crash-log rotation,
+  and unified `AppState` and dialog controller disposal.
 
 ### Known follow-ups
 

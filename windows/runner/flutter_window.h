@@ -74,7 +74,9 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> shell_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> share_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> bluetooth_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> remote_keys_channel_;
   std::unique_ptr<BluetoothProxyWin> bluetooth_proxy_;
+  std::wstring ipc_token_;
   // Roadmap Phase 4: the native background-transfer progress popup. Owned on
   // the platform thread like the rest of the runner's window plumbing.
   std::unique_ptr<SendPopup> send_popup_;

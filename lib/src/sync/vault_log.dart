@@ -154,9 +154,12 @@ class VaultLogEntry {
     if (rawRestoredAt is String) {
       restoredAt = DateTime.tryParse(rawRestoredAt)?.toUtc();
     }
+    final rawVaultPath = (j['vaultPath'] as String)
+        .replaceAll('\\', '/')
+        .replaceAll(RegExp(r'/+'), '/');
     return VaultLogEntry(
       relPath: j['relPath'] as String,
-      vaultPath: j['vaultPath'] as String,
+      vaultPath: rawVaultPath,
       timestamp: DateTime.parse(j['timestamp'] as String).toUtc(),
       sizeBytes: (j['sizeBytes'] as num).toInt(),
       reason: reason,

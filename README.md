@@ -151,7 +151,7 @@ build/windows/x64/runner/Release/
 build/app/outputs/flutter-apk/app-release.apk
 ```
 
-The repository also includes PowerShell and batch wrappers (`build_release.bat`, `_run_build.bat`, `_run_build_apk.bat`) for the locally configured toolchain.
+The repository also includes PowerShell and batch wrappers (`toolchain.ps1`, `build_release.bat`, `deploy_windows_release.bat`, `_check_build.bat`, `_run_analyze.bat`, `_run_test.bat`) for the locally configured toolchain.
 
 ## Project layout
 
