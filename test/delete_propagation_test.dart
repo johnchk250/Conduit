@@ -681,6 +681,190 @@ void main() {
         .toList(growable: false);
     expect(advertised.any((e) => e['deletionApproved'] == true), isTrue);
   });
+
+  test(
+      'mirrorToPeer: re-adding a previously deleted filename resurrects '
+      'in place without moving to .syncversions', () async {
+    final mirror = await _Harness.create(direction: SyncDirection.mirrorToPeer);
+    addTearDown(mirror.dispose);
+
+    final bytes = utf8.encode('medical-report-v1');
+    mirror.aliceFs.files['Health/report.pdf'] = bytes;
+    await mirror.alice.startPair(mirror.pair);
+    expect((await mirror.aliceDb.get('Health/report.pdf'))!.deleted, isFalse);
+
+    // User deletes or moves the file away -> local tombstone created.
+    mirror.aliceFs.files.remove('Health/report.pdf');
+    await mirror.alice.reconcile(mirror.pair, null);
+    final tomb = (await mirror.aliceDb.get('Health/report.pdf'))!;
+    expect(tomb.deleted, isTrue);
+    expect(tomb.pendingDiskDelete, isFalse);
+
+    // User puts a file with the exact same filename (and even identical bytes)
+    // back into the folder.
+    mirror.aliceFs.files['Health/report.pdf'] = bytes;
+    mirror.aliceFs.moveToVaultCalls = 0;
+    mirror.aliceFs.listFilesCalls = 0;
+    await mirror.alice.reconcile(mirror.pair, null);
+
+    expect(mirror.aliceFs.files['Health/report.pdf'], bytes);
+    expect(mirror.aliceFs.moveToVaultCalls, 0);
+    expect(await mirror.alice.vaultEntries(mirror.pair), isEmpty);
+    expect(mirror.aliceFs.listFilesCalls, 1,
+        reason: 'steady-state reconcile must not walk the tree twice');
+    final resurrected = (await mirror.aliceDb.get('Health/report.pdf'))!;
+    expect(resurrected.deleted, isFalse);
+    expect(resurrected.version.dominates(tomb.version), isTrue);
+  });
+
+  test(
+      'twoWay: re-adding a previously locally-deleted filename resurrects '
+      'cleanly without moving to .syncversions', () async {
+    final bytes = utf8.encode('original-file');
+    h.aliceFs.files['notes/doc.txt'] = bytes;
+    await h.alice.startPair(h.pair);
+
+    h.aliceFs.files.remove('notes/doc.txt');
+    await h.alice.reconcile(h.pair, null);
+    final tomb = (await h.aliceDb.get('notes/doc.txt'))!;
+    expect(tomb.deleted, isTrue);
+    expect(tomb.pendingDiskDelete, isFalse);
+
+    // Re-create the same filename later.
+    final replacement = utf8.encode('new-file-same-name');
+    h.aliceFs.files['notes/doc.txt'] = replacement;
+    h.aliceFs.moveToVaultCalls = 0;
+    h.aliceFs.listFilesCalls = 0;
+    await h.alice.reconcile(h.pair, null);
+
+    expect(h.aliceFs.files['notes/doc.txt'], replacement);
+    expect(h.aliceFs.moveToVaultCalls, 0);
+    expect(h.aliceFs.listFilesCalls, 1);
+    final resurrected = (await h.aliceDb.get('notes/doc.txt'))!;
+    expect(resurrected.deleted, isFalse);
+    expect(resurrected.version.dominates(tomb.version), isTrue);
+  });
+
+  test(
+      'twoWay: re-adding a filename after an already-completed peer delete '
+      'resurrects cleanly instead of re-vaulting', () async {
+    final bytes = utf8.encode('peer-deleted-then-recreated');
+    h.aliceFs.files['reborn.txt'] = bytes;
+    await h.alice.startPair(h.pair);
+    final initial = (await h.aliceDb.get('reborn.txt'))!;
+    h.connectAlice();
+
+    final tombstone = IndexEntry(
+      relPath: 'reborn.txt',
+      size: 0,
+      mtime: 0,
+      sha256: '',
+      version: initial.version.bump(_peer),
+      sequence: initial.sequence + 1,
+      deleted: true,
+    );
+    await h.deliverToAlice({
+      't': Msg.indexUpdate,
+      'pairId': h.pair.id,
+      'folderId': h.pair.id,
+      'entries': [tombstone.toJson()],
+      'fromSequence': 0,
+    });
+    expect(h.aliceFs.files.containsKey('reborn.txt'), isFalse);
+    final tombRow = (await h.aliceDb.get('reborn.txt'))!;
+    expect(tombRow.deleted, isTrue);
+    expect(tombRow.pendingDiskDelete, isFalse);
+    expect(h.aliceFs.moveToVaultCalls, 1);
+
+    // User later places a file with the same name (even identical bytes) back.
+    h.aliceFs.files['reborn.txt'] = bytes;
+    await h.alice.reconcile(h.pair, h.session);
+
+    expect(h.aliceFs.files['reborn.txt'], bytes);
+    expect(h.aliceFs.moveToVaultCalls, 1,
+        reason: 're-created file must not be vaulted again');
+    final resurrected = (await h.aliceDb.get('reborn.txt'))!;
+    expect(resurrected.deleted, isFalse);
+    expect(resurrected.version.dominates(tombstone.version), isTrue);
+  });
+
+  test(
+      'pending peer delete does not overwrite newer local bytes written '
+      'before retry sweep runs', () async {
+    h.aliceFs.files['supersede.txt'] = utf8.encode('old-version');
+    await h.alice.startPair(h.pair);
+    final initial = (await h.aliceDb.get('supersede.txt'))!;
+
+    // Peer tombstone landed while disk removal was deferred.
+    await h.aliceDb.applyRemote(IndexEntry(
+      relPath: 'supersede.txt',
+      size: 0,
+      mtime: 0,
+      sha256: '',
+      version: initial.version.bump(_peer),
+      sequence: initial.sequence + 1,
+      deleted: true,
+    ));
+    final pendingRow = (await h.aliceDb.get('supersede.txt'))!;
+    expect(pendingRow.pendingDiskDelete, isTrue);
+
+    // User replaces the file with different local content before the sweep.
+    final fresh = utf8.encode('brand-new-local-content');
+    h.aliceFs.files['supersede.txt'] = fresh;
+    h.aliceFs.moveToVaultCalls = 0;
+    await h.alice.reconcile(h.pair, null);
+
+    expect(h.aliceFs.files['supersede.txt'], fresh);
+    expect(h.aliceFs.moveToVaultCalls, 0);
+    final resurrected = (await h.aliceDb.get('supersede.txt'))!;
+    expect(resurrected.deleted, isFalse);
+    expect(resurrected.pendingDiskDelete, isFalse);
+  });
+
+  test(
+      'peer delete never permanently deletes live file when vaulting fails '
+      'and retries safely once vaulting recovers', () async {
+    final bytes = utf8.encode('must-not-lose-bytes');
+    h.aliceFs.files['locked.txt'] = bytes;
+    await h.alice.startPair(h.pair);
+    final initial = (await h.aliceDb.get('locked.txt'))!;
+    h.connectAlice();
+
+    // Simulate transient vault failure (e.g. file locked / disk error).
+    h.aliceFs.failMoveToVault = true;
+    final tombstone = IndexEntry(
+      relPath: 'locked.txt',
+      size: 0,
+      mtime: 0,
+      sha256: '',
+      version: initial.version.bump(_peer),
+      sequence: initial.sequence + 1,
+      deleted: true,
+    );
+    await h.deliverToAlice({
+      't': Msg.indexUpdate,
+      'pairId': h.pair.id,
+      'folderId': h.pair.id,
+      'entries': [tombstone.toJson()],
+      'fromSequence': 0,
+    });
+
+    // Live file must remain untouched (never silently deleted without vault).
+    expect(h.aliceFs.files['locked.txt'], bytes);
+    final deferred = (await h.aliceDb.get('locked.txt'))!;
+    expect(deferred.deleted, isTrue);
+    expect(deferred.pendingDiskDelete, isTrue);
+
+    // Once the lock clears, the next reconcile safely vaults and removes it.
+    h.aliceFs.failMoveToVault = false;
+    await h.alice.reconcile(h.pair, null);
+
+    expect(h.aliceFs.files.containsKey('locked.txt'), isFalse);
+    expect(h.aliceFs.moveToVaultCalls, 1);
+    final completed = (await h.aliceDb.get('locked.txt'))!;
+    expect(completed.deleted, isTrue);
+    expect(completed.pendingDiskDelete, isFalse);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -706,7 +890,9 @@ class _Harness {
 
   late DateTime _deliverDeadline;
 
-  static Future<_Harness> create() async {
+  static Future<_Harness> create({
+    SyncDirection direction = SyncDirection.twoWay,
+  }) async {
     final tmp = await Directory.systemTemp.createTemp('del_prop_test_');
     final stateDir = Directory(p.join(tmp.path, 'alice', 'support'));
     await stateDir.create(recursive: true);
@@ -715,7 +901,7 @@ class _Harness {
       id: 'pair-del',
       name: 'test',
       localPath: 'r',
-      direction: SyncDirection.twoWay,
+      direction: direction,
       peerDeviceId: _peer,
     );
 
@@ -854,6 +1040,9 @@ class FakeFs implements FileSystemAccess {
   }
   final Map<String, List<int>> files = {};
   int _vaultSequence = 0;
+  int moveToVaultCalls = 0;
+  int listFilesCalls = 0;
+  bool failMoveToVault = false;
   Completer<void>? _nextWriteStarted;
   Future<void>? _nextWriteRelease;
 
@@ -874,9 +1063,12 @@ class FakeFs implements FileSystemAccess {
 
   @override
   Future<List<String>> listFiles(String rootPath) async {
+    listFilesCalls++;
     final gate = listGate;
     if (gate != null) await gate.future;
-    return files.keys.toList(growable: false);
+    return files.keys
+        .where((k) => !k.startsWith('.syncversions/'))
+        .toList(growable: false);
   }
 
   @override
@@ -915,6 +1107,10 @@ class FakeFs implements FileSystemAccess {
 
   @override
   Future<String> moveToVault(String rootPath, String relPath) async {
+    if (failMoveToVault) {
+      throw const FileSystemException('simulated vault lock');
+    }
+    moveToVaultCalls++;
     final data = files.remove(relPath);
     if (data == null) throw StateError('source missing');
     final vaultPath = '.syncversions/$relPath.${_vaultSequence++}';

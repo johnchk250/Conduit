@@ -117,4 +117,29 @@ void main() {
     expect(
         await File(p.join(root.path, vaultPath2)).readAsString(), 'version 2');
   });
+
+  test('pruneEmptyVaultDirs removes empty branches and empty .syncversions',
+      () async {
+    final keepDir = Directory(p.join(root.path, '.syncversions', 'keep'));
+    final emptyLeaf =
+        Directory(p.join(root.path, '.syncversions', 'empty', 'nested'));
+    await keepDir.create(recursive: true);
+    await emptyLeaf.create(recursive: true);
+    final keepFile = File(p.join(keepDir.path, 'saved.txt'));
+    await keepFile.writeAsString('keep');
+
+    await fs.pruneEmptyVaultDirs(root.path);
+
+    expect(await emptyLeaf.exists(), isFalse);
+    expect(
+        await Directory(p.join(root.path, '.syncversions', 'empty')).exists(),
+        isFalse);
+    expect(await keepFile.exists(), isTrue);
+
+    await keepFile.delete();
+    await fs.pruneEmptyVaultDirs(root.path);
+
+    expect(await Directory(p.join(root.path, '.syncversions')).exists(),
+        isFalse);
+  });
 }

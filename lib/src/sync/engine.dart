@@ -680,36 +680,48 @@ class SyncEngine {
       final db = await _indexDbFor(pair);
       for (final entry in List<IndexEntry>.of(heldTombstones)) {
         if (!isSyncableRelativePath(entry.relPath)) continue;
-        final decision = await _applyRemoteTombstone(
+        final outcome = await _applyRemoteTombstone(
           pair.id,
           entry,
           sourcePeerId: pair.peerDeviceId,
         );
-        if (decision != DeleteDecision.deleteWins) continue;
+        if (outcome.decision != DeleteDecision.deleteWins) continue;
         await db.markDeletedLocal(
           relPath: entry.relPath,
           deviceId: deviceId,
           deletionApproved: true,
+          pendingDiskDelete: !outcome.diskRemoved,
+          pendingDeleteSha: outcome.diskRemoved ? '' : outcome.targetSha,
         );
-        accepted++;
+        if (outcome.diskRemoved) accepted++;
       }
       for (final relPath in List<String>.of(heldBytes)) {
         if (!isSyncableRelativePath(relPath)) continue;
         final stat = await fs.stat(pair.localPath, relPath);
-        if (stat == null) continue;
+        if (stat == null) {
+          await db.clearPendingDiskDelete(relPath);
+          continue;
+        }
         final prior = await db.get(relPath);
         if (prior == null || !prior.deleted) continue;
-        final vault = await vaultBeforeDestructiveChange(
-          pair: pair,
-          relPath: relPath,
-          reason: VaultReason.peerDelete,
-          sourcePeerId: pair.peerDeviceId,
-          prior: prior,
-        );
         try {
-          if (vault.status != VaultOutcomeStatus.moved) {
-            await fs.delete(pair.localPath, relPath);
+          final removal = await _removeDiskFileWithVault(
+            pair: pair,
+            relPath: relPath,
+            reason: VaultReason.peerDelete,
+            sourcePeerId: pair.peerDeviceId,
+            prior: prior,
+          );
+          if (!removal.removed) {
+            log(
+              pair.id,
+              'Deferred accept delete for $relPath '
+              '(recovery copy status: ${removal.vault.status.name})',
+              SyncEventLevel.warn,
+            );
+            continue;
           }
+          await db.clearPendingDiskDelete(relPath);
         } catch (e) {
           log(pair.id, 'Accept delete failed for $relPath: $e',
               SyncEventLevel.warn);
@@ -1403,6 +1415,49 @@ class SyncEngine {
     await vlog.remove(entry);
   }
 
+  /// Moves [relPath] into `.syncversions` before removing it from disk.
+  ///
+  /// Only falls back to `fs.delete` when an identical verified copy already
+  /// exists in `.syncversions` (`VaultOutcomeStatus.deduplicated`). If vaulting
+  /// fails or is rate-limited, the live file is left intact so destructive sync
+  /// actions never silently cause permanent data loss.
+  Future<({bool removed, VaultOutcome vault})> _removeDiskFileWithVault({
+    required FolderPair pair,
+    required String relPath,
+    required VaultReason reason,
+    String? sourcePeerId,
+    IndexEntry? prior,
+  }) async {
+    final vault = await vaultBeforeDestructiveChange(
+      pair: pair,
+      relPath: relPath,
+      reason: reason,
+      sourcePeerId: sourcePeerId,
+      prior: prior,
+    );
+    switch (vault.status) {
+      case VaultOutcomeStatus.moved:
+      case VaultOutcomeStatus.absent:
+        return (removed: true, vault: vault);
+      case VaultOutcomeStatus.deduplicated:
+        await fs.delete(pair.localPath, relPath);
+        return (removed: true, vault: vault);
+      case VaultOutcomeStatus.rateLimited:
+      case VaultOutcomeStatus.failed:
+      case VaultOutcomeStatus.invalidPath:
+        return (removed: false, vault: vault);
+    }
+  }
+
+  Future<void> _pruneEmptyVaultDirsBestEffort(FolderPair pair) async {
+    final cleaner = fs;
+    if (cleaner is! VaultDirectoryCleaner) return;
+    try {
+      await (cleaner as VaultDirectoryCleaner)
+          .pruneEmptyVaultDirs(pair.localPath);
+    } catch (_) {}
+  }
+
   Future<VaultDeletionResult> deleteVaultEntries(
     FolderPair pair,
     Iterable<VaultLogEntry> requestedEntries,
@@ -1443,6 +1498,10 @@ class SyncEngine {
         log(pair.id, 'Could not remove an archived version: $e',
             SyncEventLevel.warn);
       }
+    }
+
+    if (deleted > 0 || missing > 0) {
+      await _pruneEmptyVaultDirsBestEffort(pair);
     }
 
     return VaultDeletionResult(
@@ -1516,6 +1575,9 @@ class SyncEngine {
       }
     }
     await vlog.replaceAll(survivors);
+    if (deleted > 0 || missing > 0 || survivors.isEmpty) {
+      await _pruneEmptyVaultDirsBestEffort(pair);
+    }
     return VaultRetentionResult(
       expired: expired,
       deleted: deleted,
@@ -2533,13 +2595,19 @@ class SyncEngine {
         // sweep. Here only never-indexed, replica-only files are removed, and
         // an empty source index is never treated as authority to wipe them.
         if (sourceLive.isEmpty) continue;
-        final vault = await vaultBeforeDestructiveChange(
+        final removal = await _removeDiskFileWithVault(
           pair: pair,
           relPath: relPath,
           reason: VaultReason.peerDelete,
         );
-        if (vault.status != VaultOutcomeStatus.moved) {
-          await fs.delete(pair.localPath, relPath);
+        if (!removal.removed) {
+          log(
+            pair.id,
+            'Deferred replica-only file removal for $relPath '
+            '(recovery copy status: ${removal.vault.status.name})',
+            SyncEventLevel.warn,
+          );
+          continue;
         }
         removedReplicaFiles++;
         log(pair.id, 'Removed replica-only file $relPath', SyncEventLevel.info);
@@ -3381,15 +3449,17 @@ class SyncEngine {
       // delete-vs-edit at receive time, BEFORE applyRemote merges the peer's
       // delete-counter into our row (after the merge the dominance test would
       // no longer be clean). See [_applyRemoteTombstone] for the full rule.
+      bool? pendingDiskDelete;
+      String? pendingDeleteSha;
       if (pair.direction == SyncDirection.mirrorFromPeer) {
         await db.applyMirrorSource(entry);
       } else if (entry.deleted) {
-        final decision = await _applyRemoteTombstone(
+        final outcome = await _applyRemoteTombstone(
           pairId,
           entry,
           sourcePeerId: session.peer.deviceId,
         );
-        if (decision == DeleteDecision.editWins) {
+        if (outcome.decision == DeleteDecision.editWins) {
           // Concurrent local edit won: do NOT store deleted=1 (a later sweep
           // would then delete our edit). The counter was already merged into our
           // LIVE row by _applyRemoteTombstone; just drop the tombstone from the
@@ -3400,6 +3470,13 @@ class SyncEngine {
           learned++;
           continue;
         }
+        if (outcome.decision == DeleteDecision.deleteWins) {
+          pendingDiskDelete = !outcome.diskRemoved;
+          pendingDeleteSha = outcome.diskRemoved ? '' : outcome.targetSha;
+        } else {
+          pendingDiskDelete = false;
+          pendingDeleteSha = '';
+        }
         // deleteWins OR nothingToDecide: store the tombstone via applyRemote.
       }
       if (pair.direction != SyncDirection.mirrorFromPeer) {
@@ -3407,6 +3484,8 @@ class SyncEngine {
           entry,
           allowLocalTombstoneOverride: !pair.direction.sendsChanges,
           localDeviceId: deviceId,
+          pendingDiskDelete: pendingDiskDelete,
+          pendingDeleteSha: pendingDeleteSha,
         );
       }
       if (entry.sequence > maxSeq) maxSeq = entry.sequence;
@@ -3565,25 +3644,46 @@ class SyncEngine {
   ///     The caller instead merges the peer's counter into our LIVE row.
   ///   - [DeleteDecision.nothingToDecide]: no live prior row (nothing on disk);
   ///     caller stores the tombstone as-is.
-  Future<DeleteDecision> _applyRemoteTombstone(
+  Future<({DeleteDecision decision, bool diskRemoved, String targetSha})>
+      _applyRemoteTombstone(
     String pairId,
     IndexEntry entry, {
     String? sourcePeerId,
   }) async {
     if (!isSyncableRelativePath(entry.relPath)) {
-      return DeleteDecision.nothingToDecide;
+      return (
+        decision: DeleteDecision.nothingToDecide,
+        diskRemoved: true,
+        targetSha: '',
+      );
     }
     final pair = _pairById(pairId);
-    if (pair == null) return DeleteDecision.nothingToDecide;
+    if (pair == null || !pair.direction.receivesChanges) {
+      return (
+        decision: DeleteDecision.nothingToDecide,
+        diskRemoved: true,
+        targetSha: '',
+      );
+    }
     final db = _indexDbs[pairId];
-    if (db == null) return DeleteDecision.nothingToDecide;
+    if (db == null) {
+      return (
+        decision: DeleteDecision.nothingToDecide,
+        diskRemoved: true,
+        targetSha: '',
+      );
+    }
 
     final prior = await db.get(entry.relPath);
     // No prior row, or a prior that's itself already a tombstone: nothing on
     // disk to delete (a prior tombstone means disk was already cleared on an
     // earlier pass). Caller stores the tombstone as-is.
     if (prior == null || prior.deleted) {
-      return DeleteDecision.nothingToDecide;
+      return (
+        decision: DeleteDecision.nothingToDecide,
+        diskRemoved: true,
+        targetSha: '',
+      );
     }
 
     // A tombstone may remove a live file only when it dominates-or-equals that
@@ -3601,53 +3701,74 @@ class SyncEngine {
           pairId,
           'Kept ${entry.relPath} (local live version wins over peer delete)',
           SyncEventLevel.info);
-      return DeleteDecision.editWins;
+      return (
+        decision: DeleteDecision.editWins,
+        diskRemoved: false,
+        targetSha: '',
+      );
     }
 
-    // Delete is authoritative (its version dominates-or-equals ours). Remove
-    // the bytes from disk. fs.delete is a no-op if the file is already gone,
-    // so this is safe to repeat. A failure is non-fatal: the reconcile-time
-    // sweep [_propagateRemoteDeletes] retries every pass.
-    final vault = await vaultBeforeDestructiveChange(
-      pair: pair,
-      relPath: entry.relPath,
-      reason: VaultReason.peerDelete,
-      sourcePeerId: sourcePeerId,
-      prior: prior,
-    );
+    // Delete is authoritative (its version dominates-or-equals ours). Save a
+    // recovery copy and remove the bytes from disk. If vaulting fails or is
+    // rate-limited, keep the file intact and mark the tombstone pending so a
+    // later sweep can retry safely without silent data loss.
+    final targetSha = prior.localSha.isNotEmpty ? prior.localSha : prior.sha256;
     try {
-      if (vault.status != VaultOutcomeStatus.moved) {
-        await fs.delete(pair.localPath, entry.relPath);
+      final removal = await _removeDiskFileWithVault(
+        pair: pair,
+        relPath: entry.relPath,
+        reason: VaultReason.peerDelete,
+        sourcePeerId: sourcePeerId,
+        prior: prior,
+      );
+      if (!removal.removed) {
+        log(
+          pairId,
+          'Deferred delete-to-disk for ${entry.relPath} '
+          '(recovery copy status: ${removal.vault.status.name})',
+          SyncEventLevel.warn,
+        );
+        return (
+          decision: DeleteDecision.deleteWins,
+          diskRemoved: false,
+          targetSha: targetSha,
+        );
       }
       Diag.log('delete_to_disk',
           peer: sourcePeerId ?? '',
           pairId: pairId,
           fields: {
             'path': entry.relPath,
-            'recovery': vault.status == VaultOutcomeStatus.moved,
+            'recovery': removal.vault.status == VaultOutcomeStatus.moved,
           });
       log(
           pairId,
           'Removed ${entry.relPath} (peer deleted it)'
-          '${vault.status == VaultOutcomeStatus.moved ? '; recovery copy saved' : ''}',
+          '${removal.vault.status == VaultOutcomeStatus.moved ? '; recovery copy saved' : ''}',
           SyncEventLevel.info);
+      return (
+        decision: DeleteDecision.deleteWins,
+        diskRemoved: true,
+        targetSha: '',
+      );
     } catch (e) {
       log(pairId, 'Delete-to-disk failed for ${entry.relPath}: $e',
           SyncEventLevel.warn);
+      return (
+        decision: DeleteDecision.deleteWins,
+        diskRemoved: false,
+        targetSha: targetSha,
+      );
     }
-    return DeleteDecision.deleteWins;
   }
 
-  /// Reconcile-time sweep: remove from disk any file whose DB row is a
-  /// tombstone but whose bytes are still present. This is the backlog cleaner
-  /// (orphans left by the pre-fix Phase 2 path) AND the retry path for a
-  /// receive-time delete that failed. Idempotent — once a file is gone, the
-  /// next fs.stat returns null and the row is skipped.
+  /// Reconcile-time sweep: retry ONLY tombstones that still have an uncompleted
+  /// remote disk deletion (`pendingDiskDelete == true`).
   ///
-  /// Safe by construction: a row is only `deleted=1` if the delete already won
-  /// its version-vector duel (the concurrent-edit case never stored a
-  /// tombstone — see [_applyRemoteTombstone]), so every tombstone here is an
-  /// authoritative delete whose bytes we are contractually allowed to remove.
+  /// Local tombstones and already-executed remote tombstones have
+  /// `pendingDiskDelete == false`, so newly created/re-added files at a
+  /// previously deleted filename are never yanked into `.syncversions`.
+  /// Send-only and `mirrorToPeer` pairs never run this sweep at all.
   Future<Set<String>> _currentDiskPathSet(String rootPath) async {
     if (batchListWithStat != null) {
       final entries = await batchListWithStat!(rootPath);
@@ -3658,20 +3779,59 @@ class SyncEngine {
   }
 
   Future<void> _propagateRemoteDeletes(FolderPair pair) async {
+    if (!pair.direction.receivesChanges) return;
     final db = _indexDbs[pair.id];
     if (db == null) return;
-    final tombstones = await db.tombstones();
-    if (tombstones.isEmpty) return;
-    final liveDisk = await _currentDiskPathSet(pair.localPath);
+    final pendingRows = await db.pendingDiskDeletes();
+    if (pendingRows.isEmpty) {
+      if (_sweepDeletionHoldPaths.remove(pair.id) != null) {
+        _refreshHoldStatus(pair.id);
+      }
+      return;
+    }
     final pending = <IndexEntry>[];
-    for (final t in tombstones) {
+    for (final t in pendingRows) {
       if (!isSyncableRelativePath(t.relPath)) {
         log(pair.id, 'Skipped unsafe tombstone path: ${t.relPath}',
             SyncEventLevel.warn);
+        await db.clearPendingDiskDelete(t.relPath);
         continue;
       }
-      if (!liveDisk.contains(t.relPath)) continue;
+      final stat = await fs.stat(pair.localPath, t.relPath);
+      if (stat == null) {
+        await db.clearPendingDiskDelete(t.relPath);
+        continue;
+      }
+      if (pair.direction != SyncDirection.mirrorFromPeer &&
+          t.pendingDeleteSha.isNotEmpty) {
+        String? diskSha;
+        try {
+          diskSha = await (hashFileOverride?.call(pair.localPath, t.relPath) ??
+              hashFile(fs, pair.localPath, t.relPath));
+        } catch (_) {
+          diskSha = null;
+        }
+        if (diskSha != null &&
+            diskSha.isNotEmpty &&
+            diskSha != t.pendingDeleteSha) {
+          // User replaced the file with different local content after the
+          // tombstone arrived; let the scanner resurrect it instead of deleting.
+          await db.clearPendingDiskDelete(t.relPath);
+          log(
+            pair.id,
+            'Kept ${t.relPath} (new local content supersedes pending peer delete)',
+            SyncEventLevel.info,
+          );
+          continue;
+        }
+      }
       pending.add(t);
+    }
+    if (pending.isEmpty) {
+      if (_sweepDeletionHoldPaths.remove(pair.id) != null) {
+        _refreshHoldStatus(pair.id);
+      }
+      return;
     }
     final approvedPending = pending
         .where((entry) => entry.deletionApproved)
@@ -3704,16 +3864,23 @@ class SyncEngine {
     }
     final deletionsToApply = holdUnapproved ? approvedPending : pending;
     for (final t in deletionsToApply) {
-      final vault = await vaultBeforeDestructiveChange(
-        pair: pair,
-        relPath: t.relPath,
-        reason: VaultReason.peerDelete,
-        prior: t,
-      );
       try {
-        if (vault.status != VaultOutcomeStatus.moved) {
-          await fs.delete(pair.localPath, t.relPath);
+        final removal = await _removeDiskFileWithVault(
+          pair: pair,
+          relPath: t.relPath,
+          reason: VaultReason.peerDelete,
+          prior: t,
+        );
+        if (!removal.removed) {
+          log(
+            pair.id,
+            'Deferred orphan delete for ${t.relPath} '
+            '(recovery copy status: ${removal.vault.status.name})',
+            SyncEventLevel.warn,
+          );
+          continue;
         }
+        await db.clearPendingDiskDelete(t.relPath);
         log(
             pair.id,
             'Removed orphan ${t.relPath} (tombstoned, was still on disk)',

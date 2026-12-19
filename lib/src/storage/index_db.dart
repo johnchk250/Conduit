@@ -48,6 +48,17 @@ class IndexEntry {
   final int localSize;
   final int localMtime;
 
+  /// DB-LOCAL ONLY — never serialized on the wire. True only when a remote
+  /// tombstone was accepted while local bytes still needed to be removed from
+  /// disk (e.g. receive-time removal failed/deferred, or mirror replica
+  /// deletion). Cleared as soon as disk removal succeeds or the file is absent
+  /// or replaced with different local content. Local deletes never set this.
+  final bool pendingDiskDelete;
+
+  /// DB-LOCAL ONLY — SHA-256 of the local bytes that the pending remote
+  /// tombstone authorized deleting ('' when unrestricted, e.g. mirrorFromPeer).
+  final String pendingDeleteSha;
+
   IndexEntry({
     required this.relPath,
     required this.size,
@@ -61,6 +72,8 @@ class IndexEntry {
     this.localSha = '',
     this.localSize = 0,
     this.localMtime = 0,
+    this.pendingDiskDelete = false,
+    this.pendingDeleteSha = '',
   });
 
   /// Copy with an updated local-disk observation (preserving everything else).
@@ -85,6 +98,8 @@ class IndexEntry {
         localSha: sha,
         localSize: observedSize ?? localSize,
         localMtime: observedMtime ?? localMtime,
+        pendingDiskDelete: pendingDiskDelete,
+        pendingDeleteSha: pendingDeleteSha,
       );
 
   /// Copy with an updated [version] (preserving everything else). Used by
@@ -104,6 +119,8 @@ class IndexEntry {
         localSha: localSha,
         localSize: localSize,
         localMtime: localMtime,
+        pendingDiskDelete: pendingDiskDelete,
+        pendingDeleteSha: pendingDeleteSha,
       );
 
   /// True if this entry has a usable whole-file digest. The legacy
@@ -320,7 +337,9 @@ class IndexDb {
         block_hashes TEXT,
         local_sha    TEXT NOT NULL DEFAULT '',
         local_size   INTEGER NOT NULL DEFAULT 0,
-        local_mtime  INTEGER NOT NULL DEFAULT 0
+        local_mtime  INTEGER NOT NULL DEFAULT 0,
+        pending_disk_delete INTEGER NOT NULL DEFAULT 0,
+        pending_delete_sha  TEXT NOT NULL DEFAULT ''
       )
     ''');
     await db.execute('CREATE INDEX seq_index ON files(sequence)');
@@ -347,6 +366,14 @@ class IndexDb {
     if (!cols.any((c) => (c['name'] as String?) == 'delete_approved')) {
       await db.execute(
           'ALTER TABLE files ADD COLUMN delete_approved INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.any((c) => (c['name'] as String?) == 'pending_disk_delete')) {
+      await db.execute(
+          'ALTER TABLE files ADD COLUMN pending_disk_delete INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.any((c) => (c['name'] as String?) == 'pending_delete_sha')) {
+      await db.execute(
+          "ALTER TABLE files ADD COLUMN pending_delete_sha TEXT NOT NULL DEFAULT ''");
     }
   }
 
@@ -481,6 +508,29 @@ class IndexDb {
     final rows = await _db.rawQuery(
         'SELECT * FROM files WHERE deleted = 1 ORDER BY sequence ASC');
     return rows.map(_rowToEntry).toList(growable: false);
+  }
+
+  /// Tombstones that still have an uncompleted remote delete waiting to be
+  /// applied on local disk. Local deletes and already-executed remote deletes
+  /// have `pending_disk_delete = 0`, so newly re-created files at previously
+  /// deleted paths are never swept back into `.syncversions`.
+  Future<List<IndexEntry>> pendingDiskDeletes() async {
+    final rows = await _db.rawQuery(
+      'SELECT * FROM files WHERE deleted = 1 AND pending_disk_delete = 1 '
+      'ORDER BY sequence ASC',
+    );
+    return rows.map(_rowToEntry).toList(growable: false);
+  }
+
+  /// Clear the pending-disk-delete flag once the local file has been removed,
+  /// is already absent, or has been superseded by new local content.
+  Future<void> clearPendingDiskDelete(String relPath) async {
+    await _db.update(
+      'files',
+      {'pending_disk_delete': 0, 'pending_delete_sha': ''},
+      where: 'path = ?',
+      whereArgs: [relPath],
+    );
   }
 
   /// Strip the per-block hash arrays from every tombstone row.
@@ -696,6 +746,18 @@ class IndexDb {
 
       for (final observation in observations) {
         final prior = current[observation.relPath];
+        // A tombstone with a pending remote disk delete (e.g. deferred due to
+        // a transient lock, vault failure, or safety hold) must NOT be
+        // resurrected by the scanner while the same old bytes are still on
+        // disk. If the user replaced the file with different content, allow
+        // resurrection so the new local edit wins.
+        if (prior != null &&
+            prior.deleted &&
+            prior.pendingDiskDelete &&
+            (prior.pendingDeleteSha.isEmpty ||
+                observation.sha256 == prior.pendingDeleteSha)) {
+          continue;
+        }
         final priorLocalSha = prior?.localSha ?? '';
         if (prior?.deleted != true &&
             observation.sha256 == priorLocalSha &&
@@ -787,6 +849,8 @@ class IndexDb {
     required String relPath,
     required String deviceId,
     bool deletionApproved = false,
+    bool pendingDiskDelete = false,
+    String pendingDeleteSha = '',
   }) async {
     return _db.transaction((txn) async {
       final existing = await txn
@@ -809,6 +873,8 @@ class IndexDb {
           deleted: true,
           deletionApproved: deletionApproved,
           blockHashes: prior?.blockHashes ?? const <String>[],
+          pendingDiskDelete: pendingDiskDelete,
+          pendingDeleteSha: pendingDiskDelete ? pendingDeleteSha : '',
         )),
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
@@ -844,6 +910,8 @@ class IndexDb {
             localSha: prior.localSha,
             localSize: prior.localSize,
             localMtime: prior.localMtime,
+            pendingDiskDelete: prior.pendingDiskDelete,
+            pendingDeleteSha: prior.pendingDeleteSha,
           )),
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
@@ -958,6 +1026,8 @@ class IndexDb {
     IndexEntry remote, {
     bool allowLocalTombstoneOverride = false,
     String? localDeviceId,
+    bool? pendingDiskDelete,
+    String? pendingDeleteSha,
   }) async {
     await _db.transaction((txn) async {
       final existing = await txn.rawQuery(
@@ -1048,6 +1118,11 @@ class IndexDb {
           !prior.deleted &&
           remote.deleted &&
           remote.version.dominatesEq(prior.version)) {
+        final needsDiskDelete = pendingDiskDelete ?? true;
+        final priorHash =
+            prior.localSha.isNotEmpty ? prior.localSha : prior.sha256;
+        final targetSha =
+            needsDiskDelete ? (pendingDeleteSha ?? priorHash) : '';
         await txn.insert(
           'files',
           _entryToRow(IndexEntry(
@@ -1065,6 +1140,8 @@ class IndexDb {
             localSha: '',
             localSize: -1,
             localMtime: -1,
+            pendingDiskDelete: needsDiskDelete,
+            pendingDeleteSha: targetSha,
           )),
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
@@ -1131,6 +1208,27 @@ class IndexDb {
       // fetch. For a row we already had, [priorLocalSha] preserves our own
       // baseline across the peer's content update — see the next block.)
       final priorLocalSha = prior?.localSha ?? '';
+      final bool mergedPendingDiskDelete;
+      final String mergedPendingDeleteSha;
+      if (!remote.deleted) {
+        mergedPendingDiskDelete = false;
+        mergedPendingDeleteSha = '';
+      } else if (prior == null) {
+        mergedPendingDiskDelete = pendingDiskDelete ?? false;
+        mergedPendingDeleteSha =
+            mergedPendingDiskDelete ? (pendingDeleteSha ?? '') : '';
+      } else if (!prior.deleted) {
+        mergedPendingDiskDelete = pendingDiskDelete ?? true;
+        final priorHash =
+            prior.localSha.isNotEmpty ? prior.localSha : prior.sha256;
+        mergedPendingDeleteSha =
+            mergedPendingDiskDelete ? (pendingDeleteSha ?? priorHash) : '';
+      } else {
+        mergedPendingDiskDelete = pendingDiskDelete ?? prior.pendingDiskDelete;
+        mergedPendingDeleteSha = mergedPendingDiskDelete
+            ? (pendingDeleteSha ?? prior.pendingDeleteSha)
+            : '';
+      }
       final merged = prior == null
           ? (remote.deleted
               ? IndexEntry(
@@ -1146,6 +1244,8 @@ class IndexDb {
                   localSha: '',
                   localSize: -1,
                   localMtime: -1,
+                  pendingDiskDelete: mergedPendingDiskDelete,
+                  pendingDeleteSha: mergedPendingDeleteSha,
                 )
               : remote.withLocalSha(''))
           : IndexEntry(
@@ -1159,9 +1259,11 @@ class IndexDb {
               deletionApproved: remote.deletionApproved,
               blockHashes:
                   remote.deleted ? const <String>[] : remote.blockHashes,
-              localSha: priorLocalSha,
-              localSize: prior.localSize,
-              localMtime: prior.localMtime,
+              localSha: remote.deleted ? '' : priorLocalSha,
+              localSize: remote.deleted ? -1 : prior.localSize,
+              localMtime: remote.deleted ? -1 : prior.localMtime,
+              pendingDiskDelete: mergedPendingDiskDelete,
+              pendingDeleteSha: mergedPendingDeleteSha,
             );
       await txn.insert('files', _entryToRow(merged),
           conflictAlgorithm: ConflictAlgorithm.replace);
@@ -1195,6 +1297,8 @@ class IndexDb {
         localSize: live && prior?.deleted != true ? prior?.localSize ?? -1 : -1,
         localMtime:
             live && prior?.deleted != true ? prior?.localMtime ?? -1 : -1,
+        pendingDiskDelete: source.deleted,
+        pendingDeleteSha: '',
       );
       await txn.insert('files', _entryToRow(replacement),
           conflictAlgorithm: ConflictAlgorithm.replace);
@@ -1266,6 +1370,8 @@ class IndexDb {
       localSha: localSha,
       localSize: (row['local_size'] as int?) ?? 0,
       localMtime: (row['local_mtime'] as int?) ?? 0,
+      pendingDiskDelete: ((row['pending_disk_delete'] as int?) ?? 0) != 0,
+      pendingDeleteSha: (row['pending_delete_sha'] as String?) ?? '',
     );
   }
 
@@ -1283,6 +1389,8 @@ class IndexDb {
       'local_sha': e.localSha,
       'local_size': e.localSize,
       'local_mtime': e.localMtime,
+      'pending_disk_delete': e.pendingDiskDelete ? 1 : 0,
+      'pending_delete_sha': e.pendingDeleteSha,
     };
   }
 

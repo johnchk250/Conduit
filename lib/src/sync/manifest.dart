@@ -167,6 +167,13 @@ abstract interface class RootAvailabilityChecker {
   Future<bool> rootAvailable(String rootPath);
 }
 
+/// Optional filesystem capability: prune empty subdirectories inside the
+/// `.syncversions` recovery vault (and remove `.syncversions` itself when
+/// completely empty) after retention or manual vault cleanup.
+abstract interface class VaultDirectoryCleaner {
+  Future<void> pruneEmptyVaultDirs(String rootPath);
+}
+
 /// Standard filesystem access for Windows (and any platform with real File I/O).
 class LocalFileSystemAccess
     implements
@@ -174,7 +181,8 @@ class LocalFileSystemAccess
         BlockFileReader,
         StreamingPartWriter,
         TemporaryFileFinalizer,
-        RootAvailabilityChecker {
+        RootAvailabilityChecker,
+        VaultDirectoryCleaner {
   const LocalFileSystemAccess();
 
   static final Map<String, RandomAccessFile> _openParts = {};
@@ -354,6 +362,43 @@ class LocalFileSystemAccess
     final src = _containedPath(rootPath, relPath);
     await safeAtomicRename(File(src), File(dest));
     return p.join(vaultRelDir, destName);
+  }
+
+  @override
+  Future<void> pruneEmptyVaultDirs(String rootPath) async {
+    final canonical = _canonicalRoot(rootPath);
+    final vaultPath = p.normalize(p.join(canonical, '.syncversions'));
+    if (!p.isWithin(canonical, vaultPath)) return;
+    if (FileSystemEntity.typeSync(vaultPath, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return;
+    }
+    final vaultDir = Directory(vaultPath);
+    final dirs = <Directory>[];
+    try {
+      await for (final entity
+          in vaultDir.list(recursive: true, followLinks: false)) {
+        if (entity is Directory) {
+          dirs.add(entity);
+        }
+      }
+    } catch (_) {
+      return;
+    }
+    // Prune deepest directories first so newly emptied parents can also be removed.
+    dirs.sort((a, b) => b.path.length.compareTo(a.path.length));
+    for (final dir in dirs) {
+      try {
+        if (await dir.list(followLinks: false).isEmpty) {
+          await dir.delete();
+        }
+      } catch (_) {}
+    }
+    try {
+      if (await vaultDir.list(followLinks: false).isEmpty) {
+        await vaultDir.delete();
+      }
+    } catch (_) {}
   }
 
   @override

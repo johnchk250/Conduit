@@ -1036,6 +1036,7 @@ class FakeFs implements FileSystemAccess, TemporaryFileFinalizer {
     if (initial != null) files.addAll(initial);
   }
   final Map<String, List<int>> files = {};
+  int _vaultSeq = 0;
   bool failFinalize = false;
 
   Completer<void>? listFilesGate;
@@ -1050,7 +1051,9 @@ class FakeFs implements FileSystemAccess, TemporaryFileFinalizer {
     listFilesCalls++;
     final gate = listFilesGate;
     if (gate != null) await gate.future;
-    return files.keys.toList(growable: false);
+    return files.keys
+        .where((k) => !k.startsWith('.syncversions/'))
+        .toList(growable: false);
   }
 
   @override
@@ -1103,6 +1106,11 @@ class FakeFs implements FileSystemAccess, TemporaryFileFinalizer {
   }
 
   @override
-  Future<String> moveToVault(String rootPath, String relPath) async =>
-      throw UnsupportedError('not used by engine V2 tests');
+  Future<String> moveToVault(String rootPath, String relPath) async {
+    final data = files.remove(relPath);
+    if (data == null) throw StateError('source missing: $relPath');
+    final vaultPath = '.syncversions/$relPath.${_vaultSeq++}';
+    files[vaultPath] = data;
+    return vaultPath;
+  }
 }
